@@ -181,7 +181,8 @@ scripts/tab-control-cli.mjs key <tab> Escape
 scripts/tab-control-cli.mjs key <tab> Down 3           # press a key repeatedly
 ```
 
-Modifiers: `alt`, `ctrl`, `cmd`/`meta`, `shift`.
+Modifiers: `alt`, `ctrl`, `cmd`/`meta`, `shift`. Keys: the named ones above, `F1`–`F12`,
+letters and digits, so shortcuts such as `F2` or `Ctrl+A` work.
 
 ### Wait for a condition
 
@@ -233,6 +234,7 @@ the same checks, and return the same reports unless noted:
 | `tab.nav(url, { crossOrigin })`, `tab.refresh({ hard })`, `tab.front()` | `nav` stays same-host unless `crossOrigin: true` (needs the user's consent, as for the command) |
 | `tab.snap()`, `tab.html(sel)`, `tab.shot(file, { highlight })` | |
 | `tab.annotations()`, `tab.pins()`, `tab.loadall(sel, ms)` | |
+| `tab.sheet.*` | Google Sheets cells; see below |
 
 Console/network monitors (`console`, `requests`, `watch`) are not available in
 scripts; run them as separate commands.
@@ -252,6 +254,41 @@ Guidelines:
 - A script has `tab` and `sleep` only: no `import` or `require`. To save results,
   `return` them and redirect the output (`run <tab> s.js > out.json`); to use local
   data, write it into the script.
+
+### Google Sheets (`tab.sheet`)
+
+Sheets draws its grid on a canvas: cells are not elements a selector can reach,
+and typing straight onto the grid does nothing. In a `run` script, use `tab.sheet`,
+which drives the Name Box, formula bar and cell editor the way a person does:
+
+| Method | What it does |
+|---|---|
+| `tab.sheet.get('K25')` | **Returns** the cell's text, as the formula bar shows it |
+| `tab.sheet.set('K25', 'Done', { verify })` | Replaces the cell and reads it back. `verify(got, want)` accepts a value Sheets stores differently (a typed `Dec 14` becomes `12/14/2026`). |
+| `tab.sheet.append('L25', ' [me] note')` | Adds to the end of the cell, keeping what is there |
+| `tab.sheet.findRow('F', 'The avatar read', { from, to })` | **Returns** the first visible row whose cell starts with the text (a RegExp is tested; `''` finds an empty cell), or `null` |
+| `tab.sheet.select('K25')` | Goes to the cell; retries a missed jump |
+
+```bash
+scripts/tab-control-cli.mjs run <tab> <<'JS'
+const row = await tab.sheet.findRow('F', 'Inside the try-on page');
+await tab.sheet.set(`K${row}`, 'Applied on box');
+await tab.sheet.append(`L${row}`, ' [dagang] Fixed on box 12/14.');
+const next = await tab.sheet.findRow('F', '');
+await tab.sheet.set(`F${next}`, 'A new gap');
+return { row, next };
+JS
+```
+
+- **Writes are safe to repeat.** A cell that already holds the value (or already
+  ends with the appended text) is left alone, so after a failure re-run the whole
+  script.
+- **Use the sheet's own row numbers.** A CSV export (`/gviz/tq?tqx=out:csv`) leaves
+  out hidden rows and numbers the rest from 1, so its row 7 may be sheet row 20.
+  Find rows with `findRow`; `select` refuses a cell on a hidden row.
+- **Editing needs the foreground.** Sheets ignores typing in a background tab
+  without an error, so `tab.sheet` brings the tab to the front before it types,
+  which switches the user's visible tab. Say so before a long edit.
 
 ## Coordinates
 

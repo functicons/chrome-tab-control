@@ -180,3 +180,15 @@ test('run refuses to let a script attach to another tab', async () => {
     assert.match(r.stderr, /TabControl\.attach is not allowed.*\(script line 1\)/);
   });
 });
+
+test('run gives scripts the Sheets helpers as tab.sheet, with errors naming the script line', async () => {
+  await withProxy([TAB], async ({ home }) => {
+    const r = await runScript(home, `
+      console.log(Object.keys(tab.sheet).sort().join(','));
+      await tab.sheet.get('not a cell');
+    `);
+    assert.equal(r.code, 1);
+    assert.equal(r.stdout.trim(), 'append,findRow,get,select,set');
+    assert.match(r.stderr, /expected a cell like "K25".*\(script line 3\)/);
+  });
+});

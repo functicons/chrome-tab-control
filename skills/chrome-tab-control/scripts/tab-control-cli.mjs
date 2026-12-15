@@ -17,6 +17,7 @@ import {
   normalizeTabHandle, TAB_HANDLE_RE,
 } from './protocol.mjs';
 import { remoteCommand } from './remote-link.mjs';
+import { makeSheetApi } from './sheets.mjs';
 
 const TIMEOUT = 15000;
 // Sent by the proxy just before it ends a session on purpose (see tab-proxy.mjs).
@@ -699,6 +700,16 @@ async function focusStr(cdp, selector) {
   return `Focused <${r.tag}>`;
 }
 
+// Many apps (Google Sheets and Docs among them) ignore typed input in a background
+// tab without any error, so a failed edit there names the likely cause.
+const HIDDEN_TAB_HINT = 'The tab is in the background, where many apps ignore typed input: bring it to the front (front) and retry.';
+
+export function fillMismatchMessage(selector, text, got, hidden) {
+  return `Filled "${selector}" but its content does not contain the text. ` +
+    `Expected to find ${JSON.stringify(text.slice(0, 40))}, element now holds ${JSON.stringify(got.slice(0, 80))}.` +
+    (hidden ? ` ${HIDDEN_TAB_HINT}` : '');
+}
+
 // Replace an element's entire content with `text`: focus it, select what is
 // there, then insert. Input.insertText replaces the selection, so this both
 // clears stale content and avoids appending to it.
@@ -731,10 +742,8 @@ async function fillStr(cdp, selector, text) {
     })()
   `);
   if (!got.includes(text.trim().slice(0, 40))) {
-    throw new Error(
-      `Filled "${selector}" but its content does not contain the text. ` +
-      `Expected to find ${JSON.stringify(text.slice(0, 40))}, element now holds ${JSON.stringify(got.slice(0, 80))}.`
-    );
+    const hidden = (await evalStr(cdp, 'document.visibilityState')) !== 'visible';
+    throw new Error(fillMismatchMessage(selector, text, got, hidden));
   }
   return `Filled <${selector}> with ${text.length} characters`;
 }
@@ -783,6 +792,10 @@ const KEY_DEFS = {
   end: { key: 'End', code: 'End', keyCode: 35 },
   pageup: { key: 'PageUp', code: 'PageUp', keyCode: 33 },
   pagedown: { key: 'PageDown', code: 'PageDown', keyCode: 34 },
+  // F1-F12, a-z and 0-9, so shortcuts such as F2 or Ctrl+A can be pressed.
+  ...Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${i + 1}`, { key: `F${i + 1}`, code: `F${i + 1}`, keyCode: 112 + i }])),
+  ...Object.fromEntries([...'abcdefghijklmnopqrstuvwxyz'].map((c) => [c, { key: c, code: `Key${c.toUpperCase()}`, keyCode: c.toUpperCase().charCodeAt(0), text: c }])),
+  ...Object.fromEntries([...'0123456789'].map((d) => [d, { key: d, code: `Digit${d}`, keyCode: d.charCodeAt(0), text: d }])),
 };
 
 // CDP Input modifier bitmask
@@ -1276,7 +1289,7 @@ export function toPageExpression(expr, args = []) {
 // same checks (e.g. same-host nav), and return the same reports, except eval,
 // info and cdp, which return values.
 function makeTabApi(cdp) {
-  return Object.freeze(mapValues({
+  const api = mapValues({
     info: () => evalValue(cdp, '({ url: location.href, title: document.title })'),
     eval: (expr, ...args) => evalValue(cdp, toPageExpression(expr, args)),
     cdp: (method, params = {}) => {
@@ -1303,7 +1316,8 @@ function makeTabApi(cdp) {
     loadall: (selector, intervalMs = 1500) => loadAllStr(cdp, selector, intervalMs),
     annotations: () => annotationsStr(cdp),
     pins: () => picksStr(cdp),
-  }, traced));
+  }, traced);
+  return Object.freeze({ ...api, sheet: Object.freeze(mapValues(makeSheetApi(api, sleep), traced)) });
 }
 
 // The script is the body of an async function of (tab, sleep), so top-level
