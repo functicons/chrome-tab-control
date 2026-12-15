@@ -286,9 +286,11 @@ JS
 - **Use the sheet's own row numbers.** A CSV export (`/gviz/tq?tqx=out:csv`) leaves
   out hidden rows and numbers the rest from 1, so its row 7 may be sheet row 20.
   Find rows with `findRow`; `select` refuses a cell on a hidden row.
-- **Editing needs the foreground.** Sheets ignores typing in a background tab
-  without an error, so `tab.sheet` brings the tab to the front before it types,
-  which switches the user's visible tab. Say so before a long edit.
+- **Edits stay in the background.** A background tab loses keyboard focus and Sheets
+  then drops typed input without an error, so for a hidden tab `tab.sheet` turns on
+  CDP focus emulation (`Emulation.setFocusEmulationEnabled`) and types without
+  switching the user's visible tab. Do not call `tab.front()` to edit a sheet unless
+  the user agrees to it.
 
 ## Coordinates
 

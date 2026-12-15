@@ -1,7 +1,8 @@
 // Unit tests for the Google Sheets helpers (`tab.sheet`), against a fake sheet
 // that behaves like the real page in the ways that matter: the Name Box jumps to
 // a cell (and to the next visible one past a hidden row), Enter opens the cell
-// editor, typing is ignored while the tab is hidden, and a typed date is stored
+// editor, typing is ignored while the tab is hidden and unfocused (focus emulation
+// makes it count), and a typed date is stored
 // in Sheets' own format.
 //
 // Run: make test   (or: node --test tests/)
@@ -19,7 +20,7 @@ const { parseKeySpec } = await import(resolve(SCRIPTS, 'tab-control-cli.mjs'));
 function fakeSheet({ cells = {}, hiddenRows = [], visible = true, missedJumps = 0 } = {}) {
   const state = {
     cells: { ...cells }, hiddenRows: new Set(hiddenRows), visible, missedJumps,
-    at: 'A1', focus: 'grid', typed: '', editor: null, caretAtEnd: false, fronted: 0, edits: 0,
+    at: 'A1', focus: 'grid', typed: '', editor: null, caretAtEnd: false, fronted: 0, edits: 0, focusEmulated: false,
   };
   const split = (ref) => { const [, c, r] = ref.match(/^([A-Z]+)(\d+)$/); return [c, Number(r)]; };
   const store = (text) => (/^Dec 14$/.test(text) ? '12/14/2026' : text);
@@ -47,26 +48,31 @@ function fakeSheet({ cells = {}, hiddenRows = [], visible = true, missedJumps = 
     },
     click: async (selector) => { if (selector === NAME_BOX) state.focus = 'namebox'; },
     type: async (text) => {
-      if (!state.visible) return; // what Sheets does in a background tab
+      if (!state.visible && !state.focusEmulated) return; // what Sheets does in an unfocused background tab
       if (state.focus === 'namebox') state.typed += text;
       else if (state.editor !== null) state.editor = state.caretAtEnd ? state.editor + text : text;
     },
     key: async (spec) => {
       if (spec === 'Escape') { state.editor = null; state.focus = 'grid'; return; }
       if (spec !== 'Enter') throw new Error(`unexpected key ${spec}`);
-      if (state.focus === 'namebox') { if (state.visible) jump(state.typed); state.focus = 'grid'; return; }
+      if (state.focus === 'namebox') { if (state.visible || state.focusEmulated) jump(state.typed); state.focus = 'grid'; return; }
       if (state.editor === null) { state.editor = state.cells[state.at] ?? ''; state.caretAtEnd = false; return; }
       state.cells[state.at] = store(state.editor);
       state.editor = null;
       state.edits++;
     },
     front: async () => { state.visible = true; state.fronted++; },
+    cdp: async (method, params) => {
+      if (method !== 'Emulation.setFocusEmulationEnabled') throw new Error(`unexpected cdp ${method}`);
+      state.focusEmulated = params.enabled;
+      return {};
+    },
   };
   return { tab, state };
 }
 
 const noSleep = async () => {};
-const sheetOf = (opts) => { const f = fakeSheet(opts); return { ...f, sheet: makeSheetApi(f.tab, noSleep) }; };
+const sheetOf = (opts, apiOpts) => { const f = fakeSheet(opts); return { ...f, sheet: makeSheetApi(f.tab, noSleep, apiOpts) }; };
 
 // --- parseRef --------------------------------------------------------------
 
@@ -127,8 +133,16 @@ test('select on a hidden row fails and names the hidden-row cause', async () => 
   await assert.rejects(sheet.select('K7'), /could not go to K7: Sheets went to K9\. A hidden row/);
 });
 
-test('editing a background tab brings it to the front first, instead of typing into nothing', async () => {
+test('editing a background tab stays in the background: focus emulation, never the foreground', async () => {
   const { sheet, state } = sheetOf({ visible: false, cells: { K20: 'Open' } });
+  await sheet.set('K20', 'Applied on box');
+  assert.equal(state.fronted, 0);
+  assert.equal(state.visible, false);
+  assert.equal(state.cells.K20, 'Applied on box');
+});
+
+test('the foreground is taken only when asked for', async () => {
+  const { sheet, state } = sheetOf({ visible: false, cells: { K20: 'Open' } }, { foreground: true });
   await sheet.set('K20', 'Applied on box');
   assert.equal(state.fronted, 1);
   assert.equal(state.cells.K20, 'Applied on box');

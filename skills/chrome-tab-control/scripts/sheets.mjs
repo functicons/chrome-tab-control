@@ -29,14 +29,23 @@ export function parseRef(ref) {
 // come back as a date, which `verify` can accept.
 const sameText = (got, want) => String(got).trim() === String(want).trim();
 
-export function makeSheetApi(tab, sleep) {
+export function makeSheetApi(tab, sleep, { foreground = false } = {}) {
   const visible = async () => (await tab.eval('document.visibilityState')) === 'visible';
+  let focusEmulated = false;
 
   async function ensureVisible() {
     if (await visible()) return;
-    // Sheets ignores input in a background tab without an error; this is the one
-    // place a script asked to edit a sheet must take the foreground.
-    await tab.front();
+    // A background tab loses keyboard focus, and Sheets then drops typed input without
+    // an error. Focus emulation keeps the page focused while it stays hidden, so the
+    // user's visible tab never changes; the foreground is only taken on request.
+    if (foreground) {
+      await tab.front();
+      return;
+    }
+    if (!focusEmulated) {
+      await tab.cdp('Emulation.setFocusEmulationEnabled', { enabled: true });
+      focusEmulated = true;
+    }
   }
 
   async function at() {
