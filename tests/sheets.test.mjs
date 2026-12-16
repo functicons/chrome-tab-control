@@ -12,20 +12,32 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { SCRIPTS } from './helpers.mjs';
 
-const { makeSheetApi, parseRef, NAME_BOX } = await import(resolve(SCRIPTS, 'sheets.mjs'));
+const {
+  makeSheetApi, readExportCsv, parseRef, NAME_BOX, columnIndex, columnName, parseCsv, sheetLocation, cellMatcher, matchingRows,
+  qualifyRange, replacedCount, DIALOG_PROBE, NAME_BOX_FOCUSED, MAX_JUMPS, SheetStopError,
+} = await import(resolve(SCRIPTS, 'sheets.mjs'));
 const { parseKeySpec } = await import(resolve(SCRIPTS, 'tab-control-cli.mjs'));
 
 // --- a fake Google Sheets tab ----------------------------------------------
 
-function fakeSheet({ cells = {}, hiddenRows = [], visible = true, missedJumps = 0 } = {}) {
+function fakeSheet({
+  cells = {}, hiddenRows = [], visible = true, missedJumps = 0, nameBoxKeepsText = false, nameBoxRefusesFocus = false,
+} = {}) {
   const state = {
-    cells: { ...cells }, hiddenRows: new Set(hiddenRows), visible, missedJumps,
+    cells: { ...cells }, hiddenRows: new Set(hiddenRows), visible, missedJumps, nameBoxKeepsText, nameBoxRefusesFocus,
+    dialog: '', dialogs: 0,
     at: 'A1', focus: 'grid', typed: '', editor: null, caretAtEnd: false, fronted: 0, edits: 0, focusEmulated: false,
+    jumps: 0,
   };
+  // A Name Box that keeps its text shows the current cell, as the real one does.
+  if (nameBoxKeepsText) state.typed = state.at;
   const split = (ref) => { const [, c, r] = ref.match(/^([A-Z]+)(\d+)$/); return [c, Number(r)]; };
   const store = (text) => (/^Dec 14$/.test(text) ? '12/14/2026' : text);
 
   function jump(ref) {
+    state.jumps++;
+    // What the real Name Box does with text that is not a cell or range.
+    if (!/^[A-Z]+[1-9][0-9]*$/.test(ref)) { state.dialog = 'Invalid range'; state.dialogs++; return; }
     if (state.missedJumps > 0) { state.missedJumps--; return; }
     let [col, row] = split(ref);
     while (state.hiddenRows.has(row)) row++;
@@ -41,18 +53,24 @@ function fakeSheet({ cells = {}, hiddenRows = [], visible = true, missedJumps = 
         return undefined;
       }
       if (expr === 'document.visibilityState') return state.visible ? 'visible' : 'hidden';
-      if (expr.includes('.select()')) { state.typed = ''; return undefined; }
+      if (expr === DIALOG_PROBE) return state.dialog;
+      if (expr === NAME_BOX_FOCUSED) return state.focus === 'namebox';
+      if (expr.includes('.select()')) { if (!state.nameBoxKeepsText) state.typed = ''; return undefined; }
       if (expr.includes(NAME_BOX)) return state.at;
       if (expr.includes('formula-bar')) return state.cells[state.at] ?? '';
       throw new Error(`unexpected eval: ${expr}`);
     },
-    click: async (selector) => { if (selector === NAME_BOX) state.focus = 'namebox'; },
+    click: async (selector) => {
+      if (state.dialog) return;
+      if (selector === NAME_BOX && !state.nameBoxRefusesFocus) state.focus = 'namebox';
+    },
     type: async (text) => {
       if (!state.visible && !state.focusEmulated) return; // what Sheets does in an unfocused background tab
       if (state.focus === 'namebox') state.typed += text;
       else if (state.editor !== null) state.editor = state.caretAtEnd ? state.editor + text : text;
     },
     key: async (spec) => {
+      if (state.dialog) { if (spec === 'Escape') state.dialog = ''; return; } // a dialog takes every key
       if (spec === 'Escape') { state.editor = null; state.focus = 'grid'; return; }
       if (spec !== 'Enter') throw new Error(`unexpected key ${spec}`);
       if (state.focus === 'namebox') { if (state.visible || state.focusEmulated) jump(state.typed); state.focus = 'grid'; return; }
@@ -71,8 +89,28 @@ function fakeSheet({ cells = {}, hiddenRows = [], visible = true, missedJumps = 
   return { tab, state };
 }
 
+// The tab as the real export gives it: every row, hidden ones included, quoted CSV.
+function exportOf(cells) {
+  const refs = Object.keys(cells).map((ref) => ref.match(/^([A-Z]+)(\d+)$/));
+  const lastRow = Math.max(0, ...refs.map((m) => Number(m[2])));
+  const lastCol = Math.max(0, ...refs.map((m) => columnIndex(m[1])));
+  const quote = (text) => `"${String(text).replaceAll('"', '""')}"`;
+  const lines = [];
+  for (let row = 1; row <= lastRow; row++) {
+    const line = [];
+    for (let col = 0; col <= lastCol; col++) line.push(quote(cells[`${columnName(col)}${row}`] ?? ''));
+    lines.push(line.join(','));
+  }
+  return lines.join('\r\n');
+}
+
 const noSleep = async () => {};
-const sheetOf = (opts, apiOpts) => { const f = fakeSheet(opts); return { ...f, sheet: makeSheetApi(f.tab, noSleep, apiOpts) }; };
+const sheetOf = (opts, apiOpts = {}) => {
+  const f = fakeSheet(opts);
+  const readCsv = apiOpts.readCsv ?? (async () => exportOf(f.state.cells));
+  return { ...f, sheet: makeSheetApi(f.tab, noSleep, { ...apiOpts, readCsv }) };
+};
+const noExport = { readCsv: async () => { throw new Error('the sheet export answered 403'); } };
 
 // --- parseRef --------------------------------------------------------------
 
@@ -148,6 +186,41 @@ test('the foreground is taken only when asked for', async () => {
   assert.equal(state.cells.K20, 'Applied on box');
 });
 
+// --- stopping instead of flooding the user with dialogs -----------------------
+
+test('a jump that makes Sheets show a dialog stops the run after one dialog, and dismisses it', async () => {
+  // The Name Box keeps its old text, so the typed cell is appended to it: "A1K25", an invalid range.
+  const { sheet, state } = sheetOf({ nameBoxKeepsText: true });
+  await assert.rejects(sheet.select('K25'), (error) => error instanceof SheetStopError && /Invalid range/.test(error.message));
+  assert.equal(state.dialogs, 1);
+  assert.equal(state.dialog, '');
+});
+
+test('findRow stops at the first dialog instead of trying row after row', async () => {
+  const { sheet, state } = sheetOf({ nameBoxKeepsText: true, cells: { B2: '1', B3: '2' } }, noExport);
+  await assert.rejects(sheet.findRow('B', /^2$/), SheetStopError);
+  assert.equal(state.dialogs, 1);
+});
+
+test('nothing is typed when the Name Box does not take focus, so no cell gets the text', async () => {
+  const { sheet, state } = sheetOf({ nameBoxRefusesFocus: true, cells: { A1: 'header' } });
+  await assert.rejects(sheet.get('K25'), /did not take focus/);
+  assert.equal(state.cells.A1, 'header');
+  assert.equal(state.typed, '');
+});
+
+test('a dialog already open stops the run before any key is pressed', async () => {
+  const { sheet, state } = sheetOf();
+  state.dialog = 'Invalid range';
+  await assert.rejects(sheet.select('K25'), /before going to K25/);
+  assert.equal(state.jumps, 0);
+});
+
+test(`one sheet API stops after ${MAX_JUMPS} Name Box jumps`, async () => {
+  const { sheet } = sheetOf({ hiddenRows: Array.from({ length: 400 }, (_, i) => i + 2) }, noExport);
+  await assert.rejects(sheet.findRow('B', /^8$/), new RegExp(`more than ${MAX_JUMPS} Name Box jumps`));
+});
+
 // --- findRow ---------------------------------------------------------------
 
 test('findRow returns the sheet\'s own row number, skipping hidden rows', async () => {
@@ -163,6 +236,197 @@ test('findRow with "" finds the first empty row, and null when nothing matches',
   const { sheet } = sheetOf({ cells: { F2: 'a', F3: 'b' } });
   assert.equal(await sheet.findRow('F', ''), 4);
   assert.equal(await sheet.findRow('F', 'zzz', { to: 6 }), null);
+});
+
+test('findRow without the export still finds rows one by one, skipping hidden rows', async () => {
+  const { sheet } = sheetOf({ hiddenRows: [3], cells: { B3: '8', B4: '8' } }, noExport);
+  assert.equal(await sheet.findRow('B', /^8$/), 4);
+});
+
+test('findRow jumps only to the rows the export names, not through every row', async () => {
+  const cells = Object.fromEntries(Array.from({ length: 60 }, (_, i) => [`B${i + 2}`, String(i + 1)]));
+  const { sheet, state } = sheetOf({ cells });
+  assert.equal(await sheet.findRow('B', /^46$/), 47);
+  assert.ok(state.jumps <= 2, `jumped ${state.jumps} times`);
+});
+
+test('findRow passes over a hidden match the export includes and returns the visible one', async () => {
+  const { sheet } = sheetOf({ hiddenRows: [5], cells: { B5: '28', B9: '28' } });
+  assert.equal(await sheet.findRow('B', /^28$/), 9);
+});
+
+test('findRow is right even when the export numbers rows differently from the sheet', async () => {
+  const shifted = { readCsv: async () => ',ID\r\n,28\r\n' }; // says B2; the sheet has it at B6
+  const { sheet } = sheetOf({ cells: { B6: '28' } }, shifted);
+  assert.equal(await sheet.findRow('B', /^28$/, { to: 10 }), 6);
+});
+
+test('findRow trusts an export with no match, and finds an empty row past its end', async () => {
+  const { sheet, state } = sheetOf({ cells: { B2: '1', B3: '2' } });
+  assert.equal(await sheet.findRow('B', /^99$/), null);
+  assert.equal(state.jumps, 0);
+  assert.equal(await sheet.findRow('B', ''), 4);
+});
+
+test('findRows lists every matching row from one export', async () => {
+  const { sheet, state } = sheetOf({ cells: { K2: 'Open', K3: 'Ready for retest', K4: 'Open', K9: 'Open' } });
+  assert.deepEqual(await sheet.findRows('K', 'Open'), [2, 4, 9]);
+  assert.equal(state.jumps, 0);
+});
+
+test('table returns the tab as rows of cells, row 1 first', async () => {
+  const { sheet } = sheetOf({ cells: { A1: 'ID', B2: 'x, "y"' } });
+  assert.deepEqual(await sheet.table(), [['ID', ''], ['', 'x, "y"']]);
+});
+
+test('lookups share one export until a write changes the sheet', async () => {
+  let exports = 0;
+  const f = fakeSheet({ cells: { K2: 'Open', K3: 'Open' } });
+  const sheet = makeSheetApi(f.tab, noSleep, { readCsv: async () => { exports++; return exportOf(f.state.cells); } });
+  assert.deepEqual(await sheet.findRows('K', 'Open'), [2, 3]);
+  assert.equal(await sheet.findRow('K', 'Open'), 2);
+  assert.equal(exports, 1);
+  await sheet.set('K2', 'Ready for retest');
+  assert.deepEqual(await sheet.findRows('K', 'Open'), [3]);
+  assert.equal(exports, 2);
+  await sheet.table({ fresh: true });
+  assert.equal(exports, 3);
+});
+
+test('a rate-limited export is retried after a wait; other failures are not', async () => {
+  const waits = [];
+  const limited = (times) => {
+    let calls = 0;
+    return async () => {
+      if (calls++ < times) throw Object.assign(new Error('the sheet export failed: 429'), { status: 429 });
+      return 'ID\r\n8\r\n';
+    };
+  };
+  const sleepy = async (ms) => { waits.push(ms); };
+  const sheet = makeSheetApi(fakeSheet().tab, sleepy, { readCsv: limited(2) });
+  assert.deepEqual(await sheet.table(), [['ID'], ['8']]);
+  assert.equal(waits.length, 2);
+  const tooMany = makeSheetApi(fakeSheet().tab, noSleep, { readCsv: limited(9) });
+  await assert.rejects(tooMany.table(), /429/);
+  let calls = 0;
+  const forbidden = makeSheetApi(fakeSheet().tab, noSleep, {
+    readCsv: async () => { calls++; throw Object.assign(new Error('the sheet export failed: 403'), { status: 403 }); },
+  });
+  await assert.rejects(forbidden.table(), /403/);
+  assert.equal(calls, 1);
+});
+
+// --- pure helpers ------------------------------------------------------------
+
+test('columnIndex and columnName convert both ways and reject junk', () => {
+  for (const [name, index] of [['A', 0], ['K', 10], ['Z', 25], ['AA', 26], ['AZ', 51], ['ZZ', 701], ['AAA', 702]]) {
+    assert.equal(columnIndex(name), index, name);
+    assert.equal(columnName(index), name, String(index));
+  }
+  assert.equal(columnIndex('k'), 10);
+  for (const bad of ['', 'K1', 'ABCD', null]) assert.throws(() => columnIndex(bad), /expected a column/, String(bad));
+  assert.throws(() => columnName(-1), /expected a column index/);
+});
+
+test('parseCsv handles quotes, commas, newlines inside a cell and CRLF line ends', () => {
+  assert.deepEqual(parseCsv('a,"b, c","say ""hi"""\r\n"line1\nline2",,x\r\n'), [
+    ['a', 'b, c', 'say "hi"'],
+    ['line1\nline2', '', 'x'],
+  ]);
+  assert.deepEqual(parseCsv('a,b'), [['a', 'b']]);
+  assert.deepEqual(parseCsv(''), []);
+});
+
+test('sheetLocation reads the spreadsheet id and tab from any Sheets URL', () => {
+  assert.deepEqual(sheetLocation('https://docs.google.com/spreadsheets/d/1_FiC-x/edit#gid=123'), { id: '1_FiC-x', gid: '123' });
+  assert.deepEqual(sheetLocation('https://docs.google.com/spreadsheets/d/abc/edit?gid=7#gid=7'), { id: 'abc', gid: '7' });
+  assert.deepEqual(sheetLocation('https://docs.google.com/spreadsheets/d/abc/edit'), { id: 'abc', gid: '0' });
+  assert.throws(() => sheetLocation('https://example.com/'), /not a Google Sheets URL/);
+});
+
+test('cellMatcher: prefix, empty cell, and a /g RegExp that gives the same answer every time', () => {
+  assert.equal(cellMatcher('Open')('Open item'), true);
+  assert.equal(cellMatcher('')('  '), true);
+  assert.equal(cellMatcher('')('x'), false);
+  const global = cellMatcher(/^28$/g);
+  assert.deepEqual([global('28'), global('28'), global('28')], [true, true, true]);
+});
+
+test('matchingRows numbers rows from 1 and honours from/to', () => {
+  const rows = [['ID'], ['1'], ['2'], ['1'], ['1']];
+  assert.deepEqual(matchingRows(rows, 'A', /^1$/), [2, 4, 5]);
+  assert.deepEqual(matchingRows(rows, 'A', /^1$/, { from: 3, to: 4 }), [4]);
+  assert.deepEqual(matchingRows(rows, 'B', ''), [2, 3, 4, 5]);
+});
+
+// --- readExportCsv ------------------------------------------------------------
+
+function fakeLoader({ chunks = [], success = true, status = 200, failRead = false } = {}) {
+  const calls = [];
+  let next = 0;
+  const tab = {
+    info: async () => ({ url: 'https://docs.google.com/spreadsheets/d/SHEET1/edit#gid=42', title: 'UAT' }),
+    cdp: async (method, params) => {
+      calls.push([method, params]);
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'F1' } } };
+      if (method === 'Network.loadNetworkResource') return { resource: { success, httpStatusCode: status, stream: 'S1' } };
+      if (method === 'IO.read') {
+        if (failRead) throw new Error('stream gone');
+        const chunk = chunks[next++];
+        return { ...chunk, eof: next >= chunks.length };
+      }
+      if (method === 'IO.close') return {};
+      throw new Error(`unexpected cdp ${method}`);
+    },
+  };
+  return { tab, calls };
+}
+
+test('readExportCsv loads the tab\'s own export and joins its chunks as bytes', async () => {
+  const bytes = Buffer.from('ID,Note\r\n8,café → ok\r\n', 'utf8');
+  const cut = bytes.indexOf(0xc3) + 1; // splits the two bytes of "é" across chunks
+  const { tab, calls } = fakeLoader({
+    chunks: [
+      { data: bytes.subarray(0, cut).toString('base64'), base64Encoded: true },
+      { data: bytes.subarray(cut).toString('base64'), base64Encoded: true },
+    ],
+  });
+  assert.equal(await readExportCsv(tab), 'ID,Note\r\n8,café → ok\r\n');
+  const load = calls.find(([m]) => m === 'Network.loadNetworkResource')[1];
+  assert.equal(load.url, 'https://docs.google.com/spreadsheets/d/SHEET1/export?format=csv&gid=42');
+  assert.equal(load.frameId, 'F1');
+  assert.equal(calls.at(-1)[0], 'IO.close');
+});
+
+test('readExportCsv names a failed load, and closes the stream when a read fails', async () => {
+  await assert.rejects(readExportCsv(fakeLoader({ success: false, status: 403 }).tab), /the sheet export failed: 403/);
+  const { tab, calls } = fakeLoader({ failRead: true });
+  await assert.rejects(readExportCsv(tab), /stream gone/);
+  assert.equal(calls.at(-1)[0], 'IO.close');
+});
+
+// --- replaceAll ---------------------------------------------------------------
+
+test('qualifyRange puts a bare range on the current tab and keeps a named one', () => {
+  assert.equal(qualifyRange('k2:k300', 'Gaps!B9'), 'Gaps!K2:K300');
+  assert.equal(qualifyRange('K:K', "Q4 'plan'!A1"), "Q4 'plan'!K:K");
+  assert.equal(qualifyRange('Other!A1:B2', 'Gaps!B9'), 'Other!A1:B2');
+  assert.throws(() => qualifyRange('K2:K300', ''), /current tab's name/);
+  for (const bad of ['', 'K2 to K9', '=A1', null]) assert.throws(() => qualifyRange(bad, 'Gaps!B9'), /expected a range/, String(bad));
+});
+
+test('replacedCount reads the count Sheets reports, 0 for no matches, null otherwise', () => {
+  assert.equal(replacedCount('Replaced 8 instances of Applied to box with Ready for retest'), 8);
+  assert.equal(replacedCount('Replaced 1,204 instances of a with b'), 1204);
+  assert.equal(replacedCount('No matches found'), 0);
+  assert.equal(replacedCount('Match case'), null);
+});
+
+test('replaceAll refuses empty search text and unknown options before touching the tab', async () => {
+  const { sheet, state } = sheetOf();
+  await assert.rejects(sheet.replaceAll('', 'x'), /needs text to find/);
+  await assert.rejects(sheet.replaceAll('a', 'b', { wholeWord: true }), /unknown replaceAll option wholeWord/);
+  assert.equal(state.edits, 0);
 });
 
 // --- keys a sheet needs ------------------------------------------------------

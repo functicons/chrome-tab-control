@@ -18,6 +18,24 @@ export const FIND_ROW_LIMIT = 300;
 
 const A1_REF = /^[A-Z]{1,3}[1-9][0-9]{0,6}$/;
 
+// A run of jumps that goes wrong (keys landing in the wrong place) shows the user a
+// dialog per jump, so one sheet API stops after this many Name Box jumps.
+export const MAX_JUMPS = 60;
+// The text of an open Sheets dialog (e.g. "Invalid range"), or "".
+export const DIALOG_PROBE =
+  `[...document.querySelectorAll('[role="dialog"],[role="alertdialog"],.modal-dialog')]` +
+  `.filter((d) => d.offsetParent !== null).map((d) => d.textContent.trim().slice(0, 120)).join(' | ')`;
+// Whether keyboard focus is in the Name Box, so typed text cannot land in a cell.
+export const NAME_BOX_FOCUSED = `document.activeElement === document.querySelector(${JSON.stringify(NAME_BOX)})`;
+
+/** Sheets answered with a dialog, or the API cannot type safely: stop the script, never retry on another cell. */
+export class SheetStopError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SheetStopError';
+  }
+}
+
 export function parseRef(ref) {
   const text = String(ref ?? '').trim().toUpperCase();
   if (!A1_REF.test(text)) throw new Error(`expected a cell like "K25", got ${JSON.stringify(ref)}`);
@@ -29,7 +47,191 @@ export function parseRef(ref) {
 // come back as a date, which `verify` can accept.
 const sameText = (got, want) => String(got).trim() === String(want).trim();
 
-export function makeSheetApi(tab, sleep, { foreground = false } = {}) {
+// --- pure helpers ------------------------------------------------------------
+
+/** "A" -> 0, "K" -> 10, "AA" -> 26. */
+export function columnIndex(col) {
+  const text = String(col ?? '').trim().toUpperCase();
+  if (!/^[A-Z]{1,3}$/.test(text)) throw new Error(`expected a column like "K", got ${JSON.stringify(col)}`);
+  return [...text].reduce((n, ch) => n * 26 + (ch.charCodeAt(0) - 64), 0) - 1;
+}
+
+/** 0 -> "A", 10 -> "K", 26 -> "AA". */
+export function columnName(index) {
+  if (!Number.isInteger(index) || index < 0) throw new Error(`expected a column index, got ${index}`);
+  let name = '';
+  for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) name = String.fromCharCode(65 + ((n - 1) % 26)) + name;
+  return name;
+}
+
+/** RFC 4180 CSV: quoted fields may hold commas, newlines and "" for a quote. Returns rows of cells. */
+export function parseCsv(text) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let quoted = false;
+  const s = String(text);
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quoted) {
+      if (ch === '"' && s[i + 1] === '"') { cell += '"'; i++; }
+      else if (ch === '"') quoted = false;
+      else cell += ch;
+    } else if (ch === '"') quoted = true;
+    else if (ch === ',') { row.push(cell); cell = ''; }
+    else if (ch === '\n' || ch === '\r') {
+      if (ch === '\r' && s[i + 1] === '\n') i++;
+      row.push(cell); rows.push(row); row = []; cell = '';
+    } else cell += ch;
+  }
+  if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+  return rows;
+}
+
+/** The spreadsheet id and tab (gid) of a Sheets URL; gid defaults to the first tab, 0. */
+export function sheetLocation(url) {
+  const id = String(url).match(/\/spreadsheets\/d\/([A-Za-z0-9_-]+)/)?.[1];
+  if (!id) throw new Error(`not a Google Sheets URL: ${url}`);
+  const gid = String(url).match(/[#?&]gid=(\d+)/)?.[1] ?? '0';
+  return { id, gid };
+}
+
+/** The test findRow applies to a cell: a string is a prefix ("" = empty cell), a RegExp is tested. */
+export function cellMatcher(match) {
+  if (match instanceof RegExp) {
+    // A /g or /y RegExp keeps lastIndex between calls and would skip matches.
+    const re = new RegExp(match.source, match.flags.replace(/[gy]/g, ''));
+    return (text) => re.test(text);
+  }
+  const prefix = String(match);
+  return (text) => (prefix === '' ? !String(text).trim() : String(text).startsWith(prefix));
+}
+
+/** 1-based row numbers in `table` (rows of cells, row 1 first) whose cell in `col` matches. */
+export function matchingRows(table, col, match, { from = 2, to = Infinity } = {}) {
+  const index = columnIndex(col);
+  const test = cellMatcher(match);
+  const rows = [];
+  for (let row = from; row <= Math.min(to, table.length); row++) {
+    if (test(table[row - 1]?.[index] ?? '')) rows.push(row);
+  }
+  return rows;
+}
+
+// --- Find and replace ------------------------------------------------------------
+
+export const FIND_REPLACE_DIALOG = '.waffle-find-replace-dialog';
+// Elements of the dialog are tagged with this attribute so clicks and fills can name them.
+const MARK = 'data-ctc-sheet';
+const marked = (name) => `[${MARK}=${JSON.stringify(name)}]`;
+export const FIND_REPLACE_OPTIONS = Object.freeze({
+  matchCase: 'Match case',
+  entireCell: 'Match entire cell contents',
+  regex: 'Search using regular expressions',
+  formulas: 'Also search within formulas',
+  links: 'Also search within links',
+});
+// The search scopes the dialog offers; "All sheets" is never chosen by replaceAll.
+const THIS_SHEET = 'This sheet';
+const SPECIFIC_RANGE = 'Specific range';
+const DIALOG_TIMEOUT_S = 10;
+const RESULT_TIMEOUT_MS = 20000;
+const RESULT_POLL_MS = 250;
+
+/** A range on the current tab ("K2:K300"), named as Sheets names it ("Gaps!K2:K300"), from the dialog's own range text. */
+export function qualifyRange(range, dialogRange) {
+  const text = String(range ?? '').trim();
+  if (!/^(?:[^!]+!)?[A-Z]{1,3}\d*(?::[A-Z]{1,3}\d*)?$/i.test(text)) {
+    throw new Error(`expected a range like "K2:K300", got ${JSON.stringify(range)}`);
+  }
+  if (text.includes('!')) return text;
+  const at = String(dialogRange ?? '');
+  if (!at.includes('!')) throw new Error(`cannot tell the current tab's name from ${JSON.stringify(at)}`);
+  return `${at.slice(0, at.lastIndexOf('!'))}!${text.toUpperCase()}`;
+}
+
+/** The number of cells a "Replace all" changed, from the line Sheets shows; null when the line says neither. */
+export function replacedCount(message) {
+  const text = String(message ?? '');
+  const replaced = /\breplaced\s+(\d[\d,]*)/i.exec(text);
+  if (replaced) return Number(replaced[1].replaceAll(',', ''));
+  return /\bno matches found\b/i.test(text) ? 0 : null;
+}
+
+// Runs in the page: tags the dialog's controls and reports their state.
+function inspectFindReplace(dialogSelector, mark, optionLabels) {
+  const dialog = [...document.querySelectorAll(dialogSelector)].find((d) => d.offsetParent !== null);
+  if (!dialog) return null;
+  const [find, replace] = dialog.querySelectorAll('input.jfk-textinput');
+  find?.setAttribute(mark, 'find');
+  replace?.setAttribute(mark, 'replace');
+  const rangeInput = dialog.querySelector('input.waffle-range-selection-input');
+  rangeInput?.setAttribute(mark, 'range');
+  const scope = dialog.querySelector('[role=listbox]');
+  scope?.setAttribute(mark, 'scope');
+  for (const button of dialog.querySelectorAll('button')) button.setAttribute(mark, `button:${button.textContent.trim()}`);
+  const options = {};
+  for (const box of dialog.querySelectorAll('[role=checkbox]')) {
+    const label = document.getElementById(box.getAttribute('aria-labelledby'))?.textContent.trim()
+      ?? box.closest('[class*=labeled-checkbox]')?.textContent.trim() ?? '';
+    const name = Object.keys(optionLabels).find((key) => label.startsWith(optionLabels[key]));
+    if (!name) continue;
+    box.setAttribute(mark, `option:${name}`);
+    options[name] = box.getAttribute('aria-checked') === 'true';
+  }
+  const lines = [...dialog.querySelectorAll('*')]
+    .filter((e) => !e.children.length && e.offsetParent !== null && e.textContent.trim())
+    .map((e) => e.textContent.trim());
+  return {
+    hasControls: Boolean(find && replace && scope),
+    scope: scope?.textContent.trim() ?? '',
+    // Holds "<tab name>!<cell>" even while hidden, which names the current tab.
+    range: rangeInput?.value ?? '',
+    options,
+    lines,
+  };
+}
+
+// Google rate-limits the export (429 after a few requests in a row): wait this long, then try again.
+export const EXPORT_RETRY_DELAYS_MS = Object.freeze([3000, 10000]);
+const RATE_LIMITED = 429;
+
+// Reads of one export stop here: the stream of a sheet of a few thousand rows ends far sooner.
+const EXPORT_MAX_READS = 1000;
+
+// The tab's cells as CSV, loaded with the user's session. The export keeps every
+// row, hidden ones included, so its row N is the sheet's row N. A page fetch()
+// cannot read it (it redirects to another Google domain, and CORS blocks that),
+// so it is loaded the way DevTools loads a resource for the page.
+export async function readExportCsv(tab) {
+  const { id, gid } = sheetLocation((await tab.info()).url);
+  const { frameTree } = await tab.cdp('Page.getFrameTree', {});
+  const { resource } = await tab.cdp('Network.loadNetworkResource', {
+    frameId: frameTree.frame.id,
+    url: `https://docs.google.com/spreadsheets/d/${id}/export?format=csv&gid=${gid}`,
+    options: { disableCache: true, includeCredentials: true },
+  });
+  if (!resource?.success) {
+    const error = new Error(`the sheet export failed: ${resource?.httpStatusCode ?? resource?.netErrorName ?? 'no answer'}`);
+    error.status = resource?.httpStatusCode;
+    throw error;
+  }
+  const parts = [];
+  try {
+    for (let reads = 0, eof = false; !eof; reads++) {
+      if (reads >= EXPORT_MAX_READS) throw new Error('the sheet export did not end');
+      const chunk = await tab.cdp('IO.read', { handle: resource.stream });
+      parts.push(chunk.base64Encoded ? Buffer.from(chunk.data, 'base64') : Buffer.from(chunk.data, 'utf8'));
+      eof = chunk.eof;
+    }
+  } finally {
+    await tab.cdp('IO.close', { handle: resource.stream });
+  }
+  // Joined as bytes first: a multi-byte character may be split across two chunks.
+  return Buffer.concat(parts).toString('utf8');
+}
+
+export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExportCsv } = {}) {
   const visible = async () => (await tab.eval('document.visibilityState')) === 'visible';
   let focusEmulated = false;
 
@@ -52,17 +254,32 @@ export function makeSheetApi(tab, sleep, { foreground = false } = {}) {
     return tab.eval(`(document.querySelector(${JSON.stringify(NAME_BOX)}) || {}).value || ''`);
   }
 
+  let jumps = 0;
+
+  async function stopOnDialog(when) {
+    const text = await tab.eval(DIALOG_PROBE);
+    if (!text) return;
+    await tab.key('Escape'); // dismiss it once, so it does not stay in the user's way
+    throw new SheetStopError(`Sheets showed a dialog ${when} (${text}); stopped so no more appear`);
+  }
+
   async function select(ref, { attempts = SELECT_ATTEMPTS } = {}) {
     const { ref: want } = parseRef(ref);
     let last = '';
     for (let i = 0; i < attempts; i++) {
+      if (++jumps > MAX_JUMPS)
+        throw new SheetStopError(`more than ${MAX_JUMPS} Name Box jumps in one run; stopped rather than keep jumping`);
       await ensureVisible();
+      await stopOnDialog(`before going to ${want}`);
       await tab.key('Escape');
       await tab.click(NAME_BOX);
       await tab.eval(`document.querySelector(${JSON.stringify(NAME_BOX)}).select()`);
+      if (!(await tab.eval(NAME_BOX_FOCUSED)))
+        throw new SheetStopError(`the Name Box did not take focus to go to ${want}; typed text could land in a cell`);
       await tab.type(want);
       await tab.key('Enter');
       await sleep(SETTLE_MS);
+      await stopOnDialog(`going to ${want}`);
       last = await at();
       if (last === want) return want;
     }
@@ -84,6 +301,7 @@ export function makeSheetApi(tab, sleep, { foreground = false } = {}) {
   // Open the cell editor on the selected cell, put the caret at the end (append)
   // or select everything (replace), type, and commit.
   async function edit(text, { append }) {
+    forgetTable();
     await tab.key('Enter');
     await sleep(SETTLE_MS);
     await tab.eval((selector, toEnd) => {
@@ -126,27 +344,179 @@ export function makeSheetApi(tab, sleep, { foreground = false } = {}) {
     return `Appended to ${parseRef(ref).ref}`;
   }
 
-  // The first visible row from `from` whose cell in `col` matches: a string is a
-  // prefix ("" finds an empty cell), a RegExp is tested. Hidden rows are skipped,
-  // so the number returned is the sheet's own row number (a CSV export of a sheet
-  // with hidden rows numbers them differently).
-  async function findRow(col, match, { from = 2, to = FIND_ROW_LIMIT } = {}) {
-    const column = String(col).toUpperCase();
-    const test = match instanceof RegExp
-      ? (text) => match.test(text)
-      : (text) => (match === '' ? !text.trim() : text.startsWith(match));
-    for (let row = from; row <= to; row++) {
-      const ref = `${column}${row}`;
+  // One export serves every lookup until a write changes the sheet.
+  let cachedTable = null;
+  const forgetTable = () => { cachedTable = null; };
+
+  async function readCsvRetrying() {
+    for (let attempt = 0; ; attempt++) {
       try {
-        // Two tries: enough to ride out a missed jump, cheap on a hidden row.
-        await select(ref, { attempts: 2 });
-      } catch {
-        continue; // hidden: the selection lands elsewhere
+        return await readCsv(tab);
+      } catch (error) {
+        if (error?.status !== RATE_LIMITED || attempt >= EXPORT_RETRY_DELAYS_MS.length) throw error;
+        await sleep(EXPORT_RETRY_DELAYS_MS[attempt]);
       }
-      if (test(await read())) return row;
+    }
+  }
+
+  /** The whole tab as rows of cells (row 1 first), hidden rows included. Read once, again after a write or with `fresh`. */
+  async function table({ fresh = false } = {}) {
+    if (fresh || !cachedTable) cachedTable = parseCsv(await readCsvRetrying());
+    return cachedTable;
+  }
+
+  // Goes to the cell and checks it on the grid itself: false when the row is
+  // hidden (the selection lands elsewhere) or the cell does not match.
+  async function visibleMatch(ref, test) {
+    try {
+      // Two tries: enough to ride out a missed jump, cheap on a hidden row.
+      await select(ref, { attempts: 2 });
+    } catch (error) {
+      if (error instanceof SheetStopError) throw error;
+      return false;
+    }
+    return test(await read());
+  }
+
+  async function scanRows(column, test, from, to) {
+    for (let row = from; row <= to; row++) {
+      if (await visibleMatch(`${column}${row}`, test)) return row;
     }
     return null;
   }
 
-  return Object.freeze({ select, get, set, append, findRow });
+  // The first visible row from `from` whose cell in `col` matches: a string is a
+  // prefix ("" finds an empty cell), a RegExp is tested. The candidates come from
+  // one export of the tab; each is confirmed on the grid, so a hidden row or an
+  // export a moment behind the latest edit never yields a wrong row. Without the
+  // export, or when no candidate holds up, it goes row by row (slow: one jump per row).
+  async function findRow(col, match, { from = 2, to = FIND_ROW_LIMIT } = {}) {
+    const column = String(col).toUpperCase();
+    const test = cellMatcher(match);
+    let rows;
+    try {
+      rows = await table();
+    } catch {
+      return scanRows(column, test, from, to);
+    }
+    const candidates = matchingRows(rows, column, match, { from, to });
+    for (const row of candidates) {
+      if (await visibleMatch(`${column}${row}`, test)) return row;
+    }
+    // Candidates that do not hold up on the grid: the export's rows are not the sheet's.
+    if (candidates.length) return scanRows(column, test, from, to);
+    // Cells past the export's last row are empty, so only a test an empty cell passes can match there.
+    const pastEnd = Math.max(from, rows.length + 1);
+    return test('') && pastEnd <= to ? scanRows(column, test, pastEnd, to) : null;
+  }
+
+  /** Every row from `from` whose cell in `col` matches, from one export. Not checked on the grid: hidden rows included. */
+  async function findRows(col, match, { from = 2, to = Infinity } = {}) {
+    return matchingRows(await table(), col, match, { from, to });
+  }
+
+  async function inspect() {
+    return tab.eval(inspectFindReplace, FIND_REPLACE_DIALOG, MARK, FIND_REPLACE_OPTIONS);
+  }
+
+  // Clicks the visible menu item whose text starts with `text` (items end with their shortcut,
+  // e.g. "Find and replace" + "Ctrl+H"). A menu must already be open.
+  async function chooseMenuItem(text, tag) {
+    const found = await tab.eval((label, mark, name) => {
+      const item = [...document.querySelectorAll('.goog-menuitem')]
+        .find((m) => m.offsetParent !== null && m.textContent.trim().startsWith(label));
+      item?.setAttribute(mark, name);
+      return Boolean(item);
+    }, text, MARK, tag);
+    if (!found) {
+      await tab.key('Escape');
+      throw new Error(`no menu item "${text}"`);
+    }
+    await tab.click(marked(tag), { real: true });
+    await sleep(SETTLE_MS);
+  }
+
+  // Always a freshly opened dialog: one left open may still show an earlier result
+  // line, and a new result worded the same could not be told from it.
+  async function openFindReplace() {
+    await ensureVisible();
+    await closeFindReplace();
+    await tab.key('Escape');
+    // Through the Edit menu: Ctrl+H does not reach the grid of a background tab.
+    await tab.click('#docs-edit-menu', { real: true });
+    await sleep(SETTLE_MS);
+    await chooseMenuItem('Find and replace', 'menu:find-replace');
+    await tab.waitfor((selector) => [...document.querySelectorAll(selector)].some((d) => d.offsetParent !== null),
+      { timeout: DIALOG_TIMEOUT_S, args: [FIND_REPLACE_DIALOG] });
+    const state = await inspect();
+    if (!state?.hasControls) throw new Error('the Find and replace dialog opened without its usual controls');
+    return state;
+  }
+
+  async function closeFindReplace() {
+    if (!(await inspect())) return;
+    await tab.click(marked('button:Done'), { real: true });
+    await sleep(SETTLE_MS);
+  }
+
+  async function fillChecked(name, text) {
+    await tab.fill(marked(name), text);
+    const value = await tab.eval((selector) => document.querySelector(selector)?.value, marked(name));
+    if (value !== text) throw new Error(`the ${name} box holds ${JSON.stringify(value)}, not ${JSON.stringify(text)}`);
+  }
+
+  async function chooseScope(range, state) {
+    if (!range) {
+      if (state.scope !== THIS_SHEET) {
+        await tab.click(marked('scope'), { real: true });
+        await chooseMenuItem(THIS_SHEET, 'scope:this');
+      }
+      return THIS_SHEET;
+    }
+    const want = qualifyRange(range, state.range);
+    if (state.scope !== SPECIFIC_RANGE) {
+      await tab.click(marked('scope'), { real: true });
+      await chooseMenuItem(SPECIFIC_RANGE, 'scope:range');
+      await inspect();
+    }
+    await fillChecked('range', want);
+    await tab.key('Tab'); // commits the range; Enter would press the dialog's default button
+    return want;
+  }
+
+  // Replaces every match in the current tab (or in `range`, e.g. "K2:K300") using
+  // Sheets' own Find and replace, in one step, and returns how many cells changed.
+  // Never searches all tabs. Options mirror the dialog's checkboxes and default to off.
+  async function replaceAll(find, replace, { range, ...flags } = {}) {
+    const findText = String(find ?? '');
+    if (!findText) throw new Error('replaceAll needs text to find');
+    const unknown = Object.keys(flags).filter((key) => !(key in FIND_REPLACE_OPTIONS));
+    if (unknown.length) throw new Error(`unknown replaceAll option ${unknown.join(', ')}`);
+    let state = await openFindReplace();
+    try {
+      await fillChecked('find', findText);
+      await fillChecked('replace', String(replace ?? ''));
+      const scope = await chooseScope(range, state);
+      for (const name of Object.keys(FIND_REPLACE_OPTIONS)) {
+        const want = Boolean(flags[name]);
+        if (state.options[name] !== want) await tab.click(marked(`option:${name}`), { real: true });
+      }
+      state = await inspect();
+      const wrong = Object.keys(FIND_REPLACE_OPTIONS).filter((name) => state.options[name] !== Boolean(flags[name]));
+      if (wrong.length) throw new Error(`could not set ${wrong.join(', ')} in Find and replace`);
+      const before = new Set(state.lines);
+      forgetTable();
+      await tab.click(marked('button:Replace all'), { real: true });
+      for (let waited = 0; waited < RESULT_TIMEOUT_MS; waited += RESULT_POLL_MS) {
+        await sleep(RESULT_POLL_MS);
+        const message = (await inspect())?.lines.find((line) => !before.has(line) && replacedCount(line) !== null);
+        if (message) return { replaced: replacedCount(message), message, scope };
+      }
+      throw new Error('Replace all showed no result; check the sheet before running it again');
+    } finally {
+      await closeFindReplace();
+    }
+  }
+
+  return Object.freeze({ select, get, set, append, findRow, findRows, table, replaceAll });
 }
