@@ -24,7 +24,7 @@ export const MAX_JUMPS = 60;
 // The text of an open Sheets dialog (e.g. "Invalid range"), or "".
 export const DIALOG_PROBE =
   `[...document.querySelectorAll('[role="dialog"],[role="alertdialog"],.modal-dialog')]` +
-  `.filter((d) => d.offsetParent !== null).map((d) => d.textContent.trim().slice(0, 120)).join(' | ')`;
+  `.filter((d) => d.offsetParent !== null && getComputedStyle(d).visibility !== 'hidden').map((d) => d.textContent.trim().slice(0, 120)).join(' | ')`;
 // Whether keyboard focus is in the Name Box, so typed text cannot land in a cell.
 export const NAME_BOX_FOCUSED = `document.activeElement === document.querySelector(${JSON.stringify(NAME_BOX)})`;
 
