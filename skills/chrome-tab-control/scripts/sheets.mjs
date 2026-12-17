@@ -27,6 +27,9 @@ export const DIALOG_PROBE =
   `.filter((d) => d.offsetParent !== null && getComputedStyle(d).visibility !== 'hidden').map((d) => d.textContent.trim().slice(0, 120)).join(' | ')`;
 // Whether keyboard focus is in the Name Box, so typed text cannot land in a cell.
 export const NAME_BOX_FOCUSED = `document.activeElement === document.querySelector(${JSON.stringify(NAME_BOX)})`;
+// Empties the Name Box before a jump is typed. select() alone does not always take (the click's own
+// caret placement can land after it), and typed text then joins the old cell: "C1" + "J3" = "C1J3".
+export const NAME_BOX_CLEAR = `(() => { const box = document.querySelector(${JSON.stringify(NAME_BOX)}); box.select(); box.value = ''; return box.value; })()`;
 
 /** Sheets answered with a dialog, or the API cannot type safely: stop the script, never retry on another cell. */
 export class SheetStopError extends Error {
@@ -148,6 +151,64 @@ export function qualifyRange(range, dialogRange) {
   const at = String(dialogRange ?? '');
   if (!at.includes('!')) throw new Error(`cannot tell the current tab's name from ${JSON.stringify(at)}`);
   return `${at.slice(0, at.lastIndexOf('!'))}!${text.toUpperCase()}`;
+}
+
+/**
+ * The steps of a batch replace, checked before the tab is touched. `pairs` holds
+ * `[find, replace]` or `{ find, replace, ...options }` entries, applied in order;
+ * `options` (range and the dialog's checkboxes) apply to every pair unless a pair
+ * sets its own. A RegExp `find` searches with regular expressions, matching case
+ * unless it has the `i` flag.
+ */
+export function replacementSteps(pairs, options = {}) {
+  if (!Array.isArray(pairs) || !pairs.length) throw new Error('replaceMany needs a list of [find, replace] pairs');
+  return pairs.map((pair, i) => {
+    const where = `replaceMany pair ${i + 1}`;
+    const entry = Array.isArray(pair) ? { find: pair[0], replace: pair[1], extra: pair.length > 2 } : pair && typeof pair === 'object' ? { ...pair } : null;
+    if (!entry || entry.extra) throw new Error(`${where}: expected [find, replace] or { find, replace }`);
+    delete entry.extra;
+    const { find, replace, ...own } = entry;
+    const step = { ...options, ...own };
+    let text = find;
+    if (find instanceof RegExp) {
+      const odd = find.flags.replace(/[gi]/g, '');
+      if (odd) throw new Error(`${where}: Sheets cannot use the RegExp flag(s) ${odd}`);
+      text = find.source;
+      step.regex = own.regex ?? true;
+      step.matchCase = own.matchCase ?? !find.ignoreCase;
+    }
+    if (typeof text !== 'string' || !text) throw new Error(`${where}: needs text to find`);
+    const unknown = Object.keys(step).filter((key) => key !== 'range' && !(key in FIND_REPLACE_OPTIONS));
+    if (unknown.length) throw new Error(`${where}: unknown option ${unknown.join(', ')}`);
+    return { find: text, replace: String(replace ?? ''), options: step };
+  });
+}
+
+/**
+ * Cells of `table` (rows of cells, row 1 first) that Find and replace would change: in `range`
+ * ("A1:J1", "K2:K300", "K:K"; the whole table when omitted), matched as the dialog's options say.
+ * Values only, as the export gives them, so formulas and links are not searched.
+ */
+export function countMatches(table, find, { range, matchCase = false, entireCell = false, regex = false } = {}) {
+  const text = String(find ?? '');
+  if (!text) return 0;
+  const source = regex ? text : text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(entireCell ? `^(?:${source})$` : source, matchCase ? '' : 'i');
+  let [c0, r0, c1, r1] = [0, 1, Infinity, Infinity];
+  if (range) {
+    const m = /^(?:[^!]+!)?([A-Z]{1,3})(\d*)(?::([A-Z]{1,3})(\d*))?$/i.exec(String(range).trim());
+    if (!m) throw new Error(`expected a range like "K2:K300", got ${JSON.stringify(range)}`);
+    c0 = columnIndex(m[1].toUpperCase());
+    c1 = m[3] ? columnIndex(m[3].toUpperCase()) : c0;
+    r0 = m[2] ? Number(m[2]) : 1;
+    r1 = m[4] ? Number(m[4]) : m[3] ? Infinity : m[2] ? r0 : Infinity;
+  }
+  let count = 0;
+  table.forEach((row, i) => {
+    if (i + 1 < r0 || i + 1 > r1) return;
+    row.forEach((cell, col) => { if (col >= c0 && col <= c1 && re.test(String(cell))) count++; });
+  });
+  return count;
 }
 
 /** The number of cells a "Replace all" changed, from the line Sheets shows; null when the line says neither. */
@@ -273,10 +334,16 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
       await stopOnDialog(`before going to ${want}`);
       await tab.key('Escape');
       await tab.click(NAME_BOX);
-      await tab.eval(`document.querySelector(${JSON.stringify(NAME_BOX)}).select()`);
+      await tab.eval(NAME_BOX_CLEAR);
       if (!(await tab.eval(NAME_BOX_FOCUSED)))
         throw new SheetStopError(`the Name Box did not take focus to go to ${want}; typed text could land in a cell`);
       await tab.type(want);
+      // Enter on anything but the cell is no jump: Sheets may make a named range of it or show a dialog.
+      const typed = await at();
+      if (typed !== want) {
+        await tab.key('Escape');
+        throw new SheetStopError(`the Name Box held "${typed}" instead of ${want}; pressed Escape, not Enter`);
+      }
       await tab.key('Enter');
       await sleep(SETTLE_MS);
       await stopOnDialog(`going to ${want}`);
@@ -505,6 +572,11 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
       const wrong = Object.keys(FIND_REPLACE_OPTIONS).filter((name) => state.options[name] !== Boolean(flags[name]));
       if (wrong.length) throw new Error(`could not set ${wrong.join(', ')} in Find and replace`);
       const before = new Set(state.lines);
+      // The sheet's own count, for when the dialog shows no result line (seen with a range scope).
+      const countFound = async () => {
+        try { return countMatches(await table({ fresh: true }), findText, { range, ...flags }); } catch { return null; }
+      };
+      const foundBefore = flags.formulas || flags.links ? null : await countFound();
       forgetTable();
       await tab.click(marked('button:Replace all'), { real: true });
       for (let waited = 0; waited < RESULT_TIMEOUT_MS; waited += RESULT_POLL_MS) {
@@ -512,11 +584,35 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
         const message = (await inspect())?.lines.find((line) => !before.has(line) && replacedCount(line) !== null);
         if (message) return { replaced: replacedCount(message), message, scope };
       }
-      throw new Error('Replace all showed no result; check the sheet before running it again');
+      const foundAfter = foundBefore === null ? null : await countFound();
+      forgetTable();
+      if (foundAfter !== null && foundAfter < foundBefore) {
+        return { replaced: foundBefore - foundAfter, message: 'no result line; counted from the sheet', scope };
+      }
+      throw new Error(foundAfter === foundBefore && foundBefore !== null
+        ? `Replace all showed no result and the export still shows ${foundBefore} match(es); check the sheet before running it again`
+        : 'Replace all showed no result; check the sheet before running it again');
     } finally {
       await closeFindReplace();
     }
   }
 
-  return Object.freeze({ select, get, set, append, findRow, findRows, table, replaceAll });
+  // Several Replace alls in order (see replacementSteps). Every pair is checked before the
+  // first runs; a failure stops the batch and names which pairs already ran.
+  async function replaceMany(pairs, options = {}) {
+    const steps = replacementSteps(pairs, options);
+    const results = [];
+    for (const [i, step] of steps.entries()) {
+      try {
+        results.push({ find: step.find, replace: step.replace, ...(await replaceAll(step.find, step.replace, step.options)) });
+      } catch (error) {
+        error.message += ` (replaceMany stopped at pair ${i + 1} of ${steps.length}; ${i ? `pairs 1-${i} were applied` : 'no earlier pair ran'}; pair ${i + 1} may have been applied, so check the sheet)`;
+        error.applied = results;
+        throw error;
+      }
+    }
+    return results;
+  }
+
+  return Object.freeze({ select, get, set, append, findRow, findRows, table, replaceAll, replaceMany });
 }

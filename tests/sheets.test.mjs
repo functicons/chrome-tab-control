@@ -13,8 +13,8 @@ import { resolve } from 'node:path';
 import { SCRIPTS } from './helpers.mjs';
 
 const {
-  makeSheetApi, readExportCsv, parseRef, NAME_BOX, columnIndex, columnName, parseCsv, sheetLocation, cellMatcher, matchingRows,
-  qualifyRange, replacedCount, DIALOG_PROBE, NAME_BOX_FOCUSED, MAX_JUMPS, SheetStopError,
+  makeSheetApi, readExportCsv, replacementSteps, parseRef, NAME_BOX, columnIndex, columnName, parseCsv, sheetLocation, cellMatcher, matchingRows,
+  qualifyRange, replacedCount, countMatches, DIALOG_PROBE, NAME_BOX_FOCUSED, NAME_BOX_CLEAR, MAX_JUMPS, SheetStopError,
 } = await import(resolve(SCRIPTS, 'sheets.mjs'));
 const { parseKeySpec } = await import(resolve(SCRIPTS, 'tab-control-cli.mjs'));
 
@@ -22,9 +22,10 @@ const { parseKeySpec } = await import(resolve(SCRIPTS, 'tab-control-cli.mjs'));
 
 function fakeSheet({
   cells = {}, hiddenRows = [], visible = true, missedJumps = 0, nameBoxKeepsText = false, nameBoxRefusesFocus = false,
+  nameBoxIgnoresClear = false, jumpDialog = '',
 } = {}) {
   const state = {
-    cells: { ...cells }, hiddenRows: new Set(hiddenRows), visible, missedJumps, nameBoxKeepsText, nameBoxRefusesFocus,
+    cells: { ...cells }, hiddenRows: new Set(hiddenRows), visible, missedJumps, nameBoxKeepsText, nameBoxRefusesFocus, nameBoxIgnoresClear, jumpDialog,
     dialog: '', dialogs: 0,
     at: 'A1', focus: 'grid', typed: '', editor: null, caretAtEnd: false, fronted: 0, edits: 0, focusEmulated: false,
     jumps: 0,
@@ -38,6 +39,7 @@ function fakeSheet({
     state.jumps++;
     // What the real Name Box does with text that is not a cell or range.
     if (!/^[A-Z]+[1-9][0-9]*$/.test(ref)) { state.dialog = 'Invalid range'; state.dialogs++; return; }
+    if (state.jumpDialog) { state.dialog = state.jumpDialog; state.dialogs++; return; }
     if (state.missedJumps > 0) { state.missedJumps--; return; }
     let [col, row] = split(ref);
     while (state.hiddenRows.has(row)) row++;
@@ -55,8 +57,9 @@ function fakeSheet({
       if (expr === 'document.visibilityState') return state.visible ? 'visible' : 'hidden';
       if (expr === DIALOG_PROBE) return state.dialog;
       if (expr === NAME_BOX_FOCUSED) return state.focus === 'namebox';
-      if (expr.includes('.select()')) { if (!state.nameBoxKeepsText) state.typed = ''; return undefined; }
-      if (expr.includes(NAME_BOX)) return state.at;
+      if (expr === NAME_BOX_CLEAR) { if (!state.nameBoxIgnoresClear) state.typed = ''; return state.typed; }
+      // The Name Box's text: what is being typed while it has focus, else the current cell.
+      if (expr.includes(NAME_BOX)) return state.focus === 'namebox' ? state.typed : state.at;
       if (expr.includes('formula-bar')) return state.cells[state.at] ?? '';
       throw new Error(`unexpected eval: ${expr}`);
     },
@@ -73,7 +76,12 @@ function fakeSheet({
       if (state.dialog) { if (spec === 'Escape') state.dialog = ''; return; } // a dialog takes every key
       if (spec === 'Escape') { state.editor = null; state.focus = 'grid'; return; }
       if (spec !== 'Enter') throw new Error(`unexpected key ${spec}`);
-      if (state.focus === 'namebox') { if (state.visible || state.focusEmulated) jump(state.typed); state.focus = 'grid'; return; }
+      if (state.focus === 'namebox') {
+        if (state.visible || state.focusEmulated) jump(state.typed);
+        state.focus = 'grid';
+        if (state.nameBoxKeepsText) state.typed = state.at;
+        return;
+      }
       if (state.editor === null) { state.editor = state.cells[state.at] ?? ''; state.caretAtEnd = false; return; }
       state.cells[state.at] = store(state.editor);
       state.editor = null;
@@ -189,17 +197,32 @@ test('the foreground is taken only when asked for', async () => {
 // --- stopping instead of flooding the user with dialogs -----------------------
 
 test('a jump that makes Sheets show a dialog stops the run after one dialog, and dismisses it', async () => {
-  // The Name Box keeps its old text, so the typed cell is appended to it: "A1K25", an invalid range.
-  const { sheet, state } = sheetOf({ nameBoxKeepsText: true });
+  const { sheet, state } = sheetOf({ jumpDialog: 'Invalid range' });
   await assert.rejects(sheet.select('K25'), (error) => error instanceof SheetStopError && /Invalid range/.test(error.message));
   assert.equal(state.dialogs, 1);
   assert.equal(state.dialog, '');
 });
 
 test('findRow stops at the first dialog instead of trying row after row', async () => {
-  const { sheet, state } = sheetOf({ nameBoxKeepsText: true, cells: { B2: '1', B3: '2' } }, noExport);
+  const { sheet, state } = sheetOf({ jumpDialog: 'Invalid range', cells: { B2: '1', B3: '2' } }, noExport);
   await assert.rejects(sheet.findRow('B', /^2$/), SheetStopError);
   assert.equal(state.dialogs, 1);
+});
+
+test('a Name Box that keeps its old cell text still jumps, instead of typing "C1J3"', async () => {
+  const { sheet, state } = sheetOf({ nameBoxKeepsText: true, cells: { J3: 'x', C1: 'Rows pass' } });
+  await sheet.select('J3');
+  assert.equal(await sheet.get('C1'), 'Rows pass');
+  assert.equal(state.at, 'C1');
+  assert.equal(state.dialogs, 0);
+});
+
+test('text other than the cell in the Name Box is never entered: Escape, no jump, no named range', async () => {
+  const { sheet, state } = sheetOf({ nameBoxKeepsText: true, nameBoxIgnoresClear: true });
+  await assert.rejects(sheet.select('K25'), (error) => error instanceof SheetStopError && /held "A1K25" instead of K25/.test(error.message));
+  assert.equal(state.jumps, 0);
+  assert.equal(state.at, 'A1');
+  assert.equal(state.focus, 'grid');
 });
 
 test('nothing is typed when the Name Box does not take focus, so no cell gets the text', async () => {
@@ -429,6 +452,34 @@ test('replaceAll refuses empty search text and unknown options before touching t
   assert.equal(state.edits, 0);
 });
 
+test('replacementSteps keeps order, shares options, and lets a pair override them', () => {
+  const steps = replacementSteps([['Pass 3/3', 'Pass'], { find: 'Fail 0/3', replace: 'Fail', range: 'K2:K9' }], { range: 'K2:K52', entireCell: true });
+  assert.deepEqual(steps, [
+    { find: 'Pass 3/3', replace: 'Pass', options: { range: 'K2:K52', entireCell: true } },
+    { find: 'Fail 0/3', replace: 'Fail', options: { range: 'K2:K9', entireCell: true } },
+  ]);
+  assert.equal(replacementSteps([['gone', undefined]])[0].replace, '');
+});
+
+test('replacementSteps turns a RegExp into a regular-expression search with its case', () => {
+  assert.deepEqual(replacementSteps([[/Fail [12]\/3/, 'Partial']])[0], { find: 'Fail [12]\\/3', replace: 'Partial', options: { regex: true, matchCase: true } });
+  assert.equal(replacementSteps([[/pass/i, 'Pass']])[0].options.matchCase, false);
+  assert.throws(() => replacementSteps([[/a/m, 'b']]), /pair 1: Sheets cannot use the RegExp flag\(s\) m/);
+});
+
+test('replacementSteps rejects a bad batch before anything runs', () => {
+  for (const bad of [[], null, 'a']) assert.throws(() => replacementSteps(bad), /needs a list/);
+  assert.throws(() => replacementSteps([['a', 'b'], ['', 'x']]), /pair 2: needs text to find/);
+  assert.throws(() => replacementSteps([['a', 'b', 'c']]), /pair 1: expected \[find, replace\]/);
+  assert.throws(() => replacementSteps([['a', 'b']], { wholeWord: true }), /pair 1: unknown option wholeWord/);
+});
+
+test('replaceMany checks every pair before touching the tab', async () => {
+  const { sheet, state } = sheetOf();
+  await assert.rejects(sheet.replaceMany([['a', 'b'], ['', 'x']]), /pair 2: needs text to find/);
+  assert.equal(state.edits, 0);
+});
+
 // --- keys a sheet needs ------------------------------------------------------
 
 test('key accepts function keys, letters and digits for shortcuts such as F2 and Ctrl+A', () => {
@@ -446,4 +497,20 @@ test('a fill that did not land names a background tab as the likely cause, and o
   const hidden = fillMismatchMessage('#t-name-box', 'L7', 'A1', true);
   assert.match(hidden, /element now holds "A1"\. The tab is in the background.*\(front\)/);
   assert.doesNotMatch(fillMismatchMessage('#t-name-box', 'L7', 'A1', false), /background/);
+});
+
+test('countMatches counts the cells Find and replace would change, in the range and with its options', () => {
+  const table = [
+    ['Round', 'Rows pass 3/3', 'rows pass 3/3 (old)'],
+    ['1', 'Rows pass 3/3', ''],
+  ];
+  assert.equal(countMatches(table, 'Rows pass 3/3'), 3);
+  assert.equal(countMatches(table, 'Rows pass 3/3', { matchCase: true }), 2);
+  assert.equal(countMatches(table, 'Rows pass 3/3', { range: 'A1:C1' }), 2);
+  assert.equal(countMatches(table, 'Rows pass 3/3', { range: 'B:B', matchCase: true }), 2);
+  assert.equal(countMatches(table, 'Rows pass 3/3', { range: 'Results!B2', entireCell: true }), 1);
+  assert.equal(countMatches(table, 'rows pass 3/3', { entireCell: true, matchCase: true }), 0);
+  assert.equal(countMatches(table, '^\\d$', { regex: true }), 1);
+  assert.equal(countMatches(table, '3/3 (old)'), 1); // the text is literal unless regex
+  assert.throws(() => countMatches(table, 'x', { range: 'nope!' }), /expected a range/);
 });

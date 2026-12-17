@@ -269,12 +269,15 @@ which drives the Name Box, formula bar and cell editor the way a person does:
 | `tab.sheet.findRow('F', 'The avatar read', { from, to })` | **Returns** the first visible row whose cell starts with the text (a RegExp is tested; `''` finds an empty cell), or `null` |
 | `tab.sheet.findRows('K', /^Open$/, { from, to })` | **Returns** every matching row number, hidden rows included |
 | `tab.sheet.table({ fresh })` | **Returns** the whole tab as rows of cells (`rows[r - 1][c]`, row 1 first), hidden rows included |
-| `tab.sheet.replaceAll('Old', 'New', { range, entireCell, matchCase, regex, formulas, links })` | Sheets' own Find and replace → **Replace all**, in one step. **Returns** `{ replaced, message, scope }`. Searches the current tab, or `range` (`'K2:K300'`); never all tabs. Options are the dialog's checkboxes, off by default. |
+| `tab.sheet.replaceAll('Old', 'New', { range, entireCell, matchCase, regex, formulas, links })` | Sheets' own Find and replace → **Replace all**, in one step. **Returns** `{ replaced, message, scope }`; when the dialog shows no result line, `replaced` is counted from the sheet's export before and after (message `no result line; counted from the sheet`). Searches the current tab, or `range` (`'K2:K300'`); never all tabs. Options are the dialog's checkboxes, off by default. |
+| `tab.sheet.replaceMany([[from, to], ...], { range, ...options })` | Several **Replace all**s in order, for batch rewrites. A pair is `[find, replace]` or `{ find, replace, ...options }` (its own options win). A RegExp `find` searches by regular expression (case kept unless `/i`). Every pair is checked before the first runs; a failure says which pairs were applied, and that the failing pair may have been. **Returns** one `replaceAll` result per pair. |
 | `tab.sheet.select('K25')` | Goes to the cell; retries a missed jump |
 
 Every jump goes through the Name Box, and a jump that goes wrong makes Sheets show the
 user a dialog (e.g. "Invalid range"). So a run **stops at the first dialog** (dismissing
-it once) with a `SheetStopError`, never types unless the Name Box has focus, and stops
+it once) with a `SheetStopError`, never types unless the Name Box has focus, empties the
+Name Box before typing, and never presses Enter unless it holds exactly the cell (other text
+there could become a named range); it presses Escape and stops instead. It also stops
 after 60 jumps. On a `SheetStopError`, do not re-run the script: tell the user what it
 said and check the sheet first.
 
@@ -296,6 +299,18 @@ scripts/tab-control-cli.mjs run <tab> <<'JS'
 const r = await tab.sheet.replaceAll('Applied to box', 'Ready for retest',
   { range: 'K2:K300', entireCell: true, matchCase: true });
 return { ...r, left: await tab.sheet.findRows('K', /^Applied to box$/) };
+JS
+```
+
+Rewrite a whole column's values in one batch, e.g. counts into a dropdown's values:
+
+```bash
+scripts/tab-control-cli.mjs run <tab> <<'JS'
+return await tab.sheet.replaceMany([
+  ['Pass 3/3', 'Pass'],
+  ['Fail 0/3', 'Fail'],
+  [/^Fail [12]\/3$/, 'Partial'],
+], { range: 'K2:K52', entireCell: true });
 JS
 ```
 
