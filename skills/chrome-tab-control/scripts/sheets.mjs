@@ -25,11 +25,40 @@ export const MAX_JUMPS = 60;
 export const DIALOG_PROBE =
   `[...document.querySelectorAll('[role="dialog"],[role="alertdialog"],.modal-dialog')]` +
   `.filter((d) => d.offsetParent !== null && getComputedStyle(d).visibility !== 'hidden').map((d) => d.textContent.trim().slice(0, 120)).join(' | ')`;
+// Only the dialog opened by this operation is exempt while replacing. Other
+// dialogs, including passive bubbles, still stop the operation without dismissal.
+export const OTHER_DIALOG_PROBE = DIALOG_PROBE.replace('.filter((d) =>',
+  '.filter((d) => !d.matches(".waffle-find-replace-dialog") &&');
 // Whether keyboard focus is in the Name Box, so typed text cannot land in a cell.
 export const NAME_BOX_FOCUSED = `document.activeElement === document.querySelector(${JSON.stringify(NAME_BOX)})`;
-// Empties the Name Box before a jump is typed. select() alone does not always take (the click's own
-// caret placement can land after it), and typed text then joins the old cell: "C1" + "J3" = "C1J3".
-export const NAME_BOX_CLEAR = `(() => { const box = document.querySelector(${JSON.stringify(NAME_BOX)}); box.select(); box.value = ''; return box.value; })()`;
+const READY_ATTEMPTS = 30;
+const READY_SAMPLES = 3;
+
+// Runs in the page. Stable controls are a readiness heuristic, not proof that a
+// server save has completed. Include formula text to catch delayed grid updates.
+export function gridState() {
+  const active = document.querySelector('.docs-sheet-active-tab');
+  const box = document.querySelector('#t-name-box');
+  const formula = document.querySelector('#t-formula-bar-input .cell-input');
+  const busy = [...document.querySelectorAll('[aria-busy="true"]')].some(e => e.offsetParent !== null);
+  if (!active || !box || !formula || box.disabled || busy) return null;
+  return {
+    name: (active.querySelector('.docs-sheet-tab-name')?.textContent ?? active.textContent).trim(),
+    gid: new URL(location.href).hash.match(/(?:^#|&)gid=(\d+)/)?.[1]
+      ?? new URL(location.href).searchParams.get('gid') ?? '0',
+    cell: box.value,
+    formula: formula.textContent,
+  };
+}
+
+export function tagSheetTab(name, mark) {
+  const tabs = [...document.querySelectorAll('.docs-sheet-tab')];
+  const matches = tabs.filter(e =>
+    e.offsetParent !== null && (e.querySelector('.docs-sheet-tab-name')?.textContent ?? e.textContent).trim() === name);
+  if (matches.length !== 1) throw new Error(`expected one visible sheet tab named ${JSON.stringify(name)}, found ${matches.length}`);
+  for (const tab of tabs) tab.removeAttribute(mark);
+  matches[0].setAttribute(mark, 'sheet-tab');
+}
 
 /** Sheets answered with a dialog, or the API cannot type safely: stop the script, never retry on another cell. */
 export class SheetStopError extends Error {
@@ -95,7 +124,8 @@ export function parseCsv(text) {
 export function sheetLocation(url) {
   const id = String(url).match(/\/spreadsheets\/d\/([A-Za-z0-9_-]+)/)?.[1];
   if (!id) throw new Error(`not a Google Sheets URL: ${url}`);
-  const gid = String(url).match(/[#?&]gid=(\d+)/)?.[1] ?? '0';
+  const parsed = new URL(url);
+  const gid = parsed.hash.match(/(?:^#|&)gid=(\d+)/)?.[1] ?? parsed.searchParams.get('gid') ?? '0';
   return { id, gid };
 }
 
@@ -147,7 +177,11 @@ export function qualifyRange(range, dialogRange) {
   if (!/^(?:[^!]+!)?[A-Z]{1,3}\d*(?::[A-Z]{1,3}\d*)?$/i.test(text)) {
     throw new Error(`expected a range like "K2:K300", got ${JSON.stringify(range)}`);
   }
-  if (text.includes('!')) return text;
+  if (text.includes('!')) {
+    if (text.slice(0, text.lastIndexOf('!')) !== String(dialogRange).slice(0, String(dialogRange).lastIndexOf('!')))
+      throw new Error('range must belong to the current tab');
+    return text;
+  }
   const at = String(dialogRange ?? '');
   if (!at.includes('!')) throw new Error(`cannot tell the current tab's name from ${JSON.stringify(at)}`);
   return `${at.slice(0, at.lastIndexOf('!'))}!${text.toUpperCase()}`;
@@ -213,14 +247,14 @@ export function countMatches(table, find, { range, matchCase = false, entireCell
 
 /** The number of cells a "Replace all" changed, from the line Sheets shows; null when the line says neither. */
 export function replacedCount(message) {
-  const text = String(message ?? '');
-  const replaced = /\breplaced\s+(\d[\d,]*)/i.exec(text);
+  const text = String(message ?? '').trim();
+  const replaced = /^replaced\s+(\d[\d,]*)/i.exec(text);
   if (replaced) return Number(replaced[1].replaceAll(',', ''));
-  return /\bno matches found\b/i.test(text) ? 0 : null;
+  return /^no matches found\b/i.test(text) ? 0 : null;
 }
 
 // Runs in the page: tags the dialog's controls and reports their state.
-function inspectFindReplace(dialogSelector, mark, optionLabels) {
+export function inspectFindReplace(dialogSelector, mark, optionLabels) {
   const dialog = [...document.querySelectorAll(dialogSelector)].find((d) => d.offsetParent !== null);
   if (!dialog) return null;
   const [find, replace] = dialog.querySelectorAll('input.jfk-textinput');
@@ -241,7 +275,9 @@ function inspectFindReplace(dialogSelector, mark, optionLabels) {
     options[name] = box.getAttribute('aria-checked') === 'true';
   }
   const lines = [...dialog.querySelectorAll('*')]
-    .filter((e) => !e.children.length && e.offsetParent !== null && e.textContent.trim())
+    .filter((e) => e.offsetParent !== null && e.textContent.trim() &&
+      !e.matches('button,input,[role=checkbox],[role=listbox]') &&
+      !e.querySelector('button,input,[role=checkbox],[role=listbox]'))
     .map((e) => e.textContent.trim());
   return {
     hasControls: Boolean(find && replace && scope),
@@ -317,15 +353,43 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
 
   let jumps = 0;
 
-  async function stopOnDialog(when) {
-    const text = await tab.eval(DIALOG_PROBE);
+  async function stopOnDialog(when, ownedDialog = false) {
+    const text = await tab.eval(ownedDialog ? OTHER_DIALOG_PROBE : DIALOG_PROBE);
     if (!text) return;
-    await tab.key('Escape'); // dismiss it once, so it does not stay in the user's way
     throw new SheetStopError(`Sheets showed a dialog ${when} (${text}); stopped so no more appear`);
+  }
+
+  async function ready(name) {
+    let previous = null;
+    let stable = 0;
+    for (let i = 0; i < READY_ATTEMPTS; i++) {
+      await stopOnDialog('while waiting for the grid');
+      const state = await tab.eval(gridState);
+      const key = JSON.stringify(state);
+      stable = state && (!name || state.name === name) && typeof state.cell === 'string' && state.cell.trim()
+        ? (key === previous ? stable + 1 : 1) : 0;
+      if (stable >= READY_SAMPLES) return state;
+      previous = key;
+      await sleep(SETTLE_MS);
+    }
+    throw new SheetStopError('the sheet grid did not settle; check the active tab before writing');
+  }
+
+  async function goToTab(name) {
+    if (typeof name !== 'string' || !name.trim()) throw new Error('goToTab needs a sheet tab name');
+    await stopOnDialog('before switching tabs');
+    await ensureVisible();
+    await tab.eval(tagSheetTab, name, MARK);
+    forgetTable();
+    await tab.click(marked('sheet-tab'), { real: true });
+    await ready(name);
+    return name;
   }
 
   async function select(ref, { attempts = SELECT_ATTEMPTS } = {}) {
     const { ref: want } = parseRef(ref);
+    await stopOnDialog(`before going to ${want}`);
+    await ready();
     let last = '';
     for (let i = 0; i < attempts; i++) {
       if (++jumps > MAX_JUMPS)
@@ -334,13 +398,21 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
       await stopOnDialog(`before going to ${want}`);
       await tab.key('Escape');
       await tab.click(NAME_BOX);
-      await tab.eval(NAME_BOX_CLEAR);
+      await sleep(SETTLE_MS);
       if (!(await tab.eval(NAME_BOX_FOCUSED)))
         throw new SheetStopError(`the Name Box did not take focus to go to ${want}; typed text could land in a cell`);
+      // Keyboard deletion updates the application model as well as the DOM value.
+      await tab.key('Home');
+      await tab.key('Shift+End');
+      await tab.key('Backspace');
+      if (!(await tab.eval(NAME_BOX_FOCUSED)) || await at() !== '')
+        throw new SheetStopError('the Name Box did not clear; stopped before typing');
       await tab.type(want);
+      await sleep(SETTLE_MS);
+      await stopOnDialog(`before submitting ${want}`);
       // Enter on anything but the cell is no jump: Sheets may make a named range of it or show a dialog.
       const typed = await at();
-      if (typed !== want) {
+      if (typed !== want || !(await tab.eval(NAME_BOX_FOCUSED))) {
         await tab.key('Escape');
         throw new SheetStopError(`the Name Box held "${typed}" instead of ${want}; pressed Escape, not Enter`);
       }
@@ -348,7 +420,10 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
       await sleep(SETTLE_MS);
       await stopOnDialog(`going to ${want}`);
       last = await at();
-      if (last === want) return want;
+      if (last === want && !(await tab.eval(NAME_BOX_FOCUSED))) {
+        const settled = await ready();
+        if (settled.cell === want) return want;
+      }
     }
     throw new Error(
       `could not go to ${want}: Sheets went to ${last || 'nowhere'}. ` +
@@ -369,11 +444,14 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
   // or select everything (replace), type, and commit.
   async function edit(text, { append }) {
     forgetTable();
+    await stopOnDialog('before editing');
     await tab.key('Enter');
     await sleep(SETTLE_MS);
+    await stopOnDialog('opening the cell editor');
     await tab.eval((selector, toEnd) => {
       const editor = document.querySelector(selector);
-      if (!editor) throw new Error('the cell editor did not open');
+      if (!editor || !(editor === document.activeElement || editor.contains(document.activeElement)))
+        throw new Error('the cell editor did not take focus');
       const range = document.createRange();
       range.selectNodeContents(editor);
       if (toEnd) range.collapse(false);
@@ -402,7 +480,7 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
     const add = String(text);
     if (!add.trim()) throw new Error('append needs text');
     const before = await get(ref);
-    if (before.includes(add.trim())) return `${parseRef(ref).ref} already has that text`;
+    if (before.trimEnd().endsWith(add.trim())) return `${parseRef(ref).ref} already has that text`;
     await edit(add, { append: true });
     const after = await get(ref);
     if (!after.startsWith(before) || !after.trimEnd().endsWith(add.trim())) {
@@ -413,6 +491,7 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
 
   // One export serves every lookup until a write changes the sheet.
   let cachedTable = null;
+  let cachedLocation = null;
   const forgetTable = () => { cachedTable = null; };
 
   async function readCsvRetrying() {
@@ -428,6 +507,9 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
 
   /** The whole tab as rows of cells (row 1 first), hidden rows included. Read once, again after a write or with `fresh`. */
   async function table({ fresh = false } = {}) {
+    const location = (await tab.info()).url;
+    if (location !== cachedLocation) forgetTable();
+    cachedLocation = location;
     if (fresh || !cachedTable) cachedTable = parseCsv(await readCsvRetrying());
     return cachedTable;
   }
@@ -507,7 +589,8 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
   // line, and a new result worded the same could not be told from it.
   async function openFindReplace() {
     await ensureVisible();
-    await closeFindReplace();
+    await stopOnDialog('before opening Find and replace');
+    await ready();
     await tab.key('Escape');
     // Through the Edit menu: Ctrl+H does not reach the grid of a background tab.
     await tab.click('#docs-edit-menu', { real: true });
@@ -560,6 +643,7 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
     const unknown = Object.keys(flags).filter((key) => !(key in FIND_REPLACE_OPTIONS));
     if (unknown.length) throw new Error(`unknown replaceAll option ${unknown.join(', ')}`);
     let state = await openFindReplace();
+    let completed = false;
     try {
       await fillChecked('find', findText);
       await fillChecked('replace', String(replace ?? ''));
@@ -571,29 +655,39 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
       state = await inspect();
       const wrong = Object.keys(FIND_REPLACE_OPTIONS).filter((name) => state.options[name] !== Boolean(flags[name]));
       if (wrong.length) throw new Error(`could not set ${wrong.join(', ')} in Find and replace`);
+      if (state.scope !== (range ? SPECIFIC_RANGE : THIS_SHEET) || (range && state.range !== scope))
+        throw new SheetStopError('Find and replace did not keep the requested scope');
       const before = new Set(state.lines);
       // The sheet's own count, for when the dialog shows no result line (seen with a range scope).
       const countFound = async () => {
         try { return countMatches(await table({ fresh: true }), findText, { range, ...flags }); } catch { return null; }
       };
-      const foundBefore = flags.formulas || flags.links ? null : await countFound();
+      const canCount = flags.entireCell && flags.matchCase && !flags.regex && !flags.formulas && !flags.links
+        && String(replace ?? '') !== findText;
+      const foundBefore = canCount ? await countFound() : null;
       forgetTable();
+      await stopOnDialog('before Replace all', true);
       await tab.click(marked('button:Replace all'), { real: true });
       for (let waited = 0; waited < RESULT_TIMEOUT_MS; waited += RESULT_POLL_MS) {
         await sleep(RESULT_POLL_MS);
+        await stopOnDialog('waiting for Replace all', true);
         const message = (await inspect())?.lines.find((line) => !before.has(line) && replacedCount(line) !== null);
-        if (message) return { replaced: replacedCount(message), message, scope };
+        if (message) { completed = true; return { replaced: replacedCount(message), message, scope }; }
       }
       const foundAfter = foundBefore === null ? null : await countFound();
       forgetTable();
-      if (foundAfter !== null && foundAfter < foundBefore) {
+      if (foundBefore > 0 && foundAfter === 0) {
+        completed = true;
         return { replaced: foundBefore - foundAfter, message: 'no result line; counted from the sheet', scope };
       }
       throw new Error(foundAfter === foundBefore && foundBefore !== null
         ? `Replace all showed no result and the export still shows ${foundBefore} match(es); check the sheet before running it again`
         : 'Replace all showed no result; check the sheet before running it again');
     } finally {
-      await closeFindReplace();
+      if (completed) {
+        await stopOnDialog('after Replace all', true);
+        await closeFindReplace();
+      }
     }
   }
 
@@ -614,5 +708,5 @@ export function makeSheetApi(tab, sleep, { foreground = false, readCsv = readExp
     return results;
   }
 
-  return Object.freeze({ select, get, set, append, findRow, findRows, table, replaceAll, replaceMany });
+  return Object.freeze({ goToTab, select, get, set, append, findRow, findRows, table, replaceAll, replaceMany });
 }

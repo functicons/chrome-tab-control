@@ -9,12 +9,13 @@
 
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { runInNewContext } from 'node:vm';
 import { resolve } from 'node:path';
 import { SCRIPTS } from './helpers.mjs';
 
 const {
   makeSheetApi, readExportCsv, replacementSteps, parseRef, NAME_BOX, columnIndex, columnName, parseCsv, sheetLocation, cellMatcher, matchingRows,
-  qualifyRange, replacedCount, countMatches, DIALOG_PROBE, NAME_BOX_FOCUSED, NAME_BOX_CLEAR, MAX_JUMPS, SheetStopError,
+  qualifyRange, replacedCount, countMatches, DIALOG_PROBE, OTHER_DIALOG_PROBE, NAME_BOX_FOCUSED, gridState, tagSheetTab, inspectFindReplace, MAX_JUMPS, SheetStopError,
 } = await import(resolve(SCRIPTS, 'sheets.mjs'));
 const { parseKeySpec } = await import(resolve(SCRIPTS, 'tab-control-cli.mjs'));
 
@@ -28,7 +29,7 @@ function fakeSheet({
     cells: { ...cells }, hiddenRows: new Set(hiddenRows), visible, missedJumps, nameBoxKeepsText, nameBoxRefusesFocus, nameBoxIgnoresClear, jumpDialog,
     dialog: '', dialogs: 0,
     at: 'A1', focus: 'grid', typed: '', editor: null, caretAtEnd: false, fronted: 0, edits: 0, focusEmulated: false,
-    jumps: 0,
+    jumps: 0, tabName: 'Gaps', gid: '0', readyAfter: 0, selected: false, keys: [],
   };
   // A Name Box that keeps its text shows the current cell, as the real one does.
   if (nameBoxKeepsText) state.typed = state.at;
@@ -48,16 +49,31 @@ function fakeSheet({
 
   const tab = {
     eval: async (expr, ...args) => {
+      if (expr === gridState) {
+        if (state.readyAfter-- > 0) return null;
+        return { name: state.tabName, gid: state.gid, cell: state.at, formula: state.cells[state.at] ?? '' };
+      }
+      if (expr === tagSheetTab) {
+        if (!['Gaps', 'Results'].includes(args[0])) throw new Error('expected one visible sheet tab');
+        state.targetTab = args[0]; return;
+      }
       if (typeof expr === 'function') {
-        // The caret placement in the cell editor: (selector, toEnd).
-        if (state.editor === null) throw new Error('the cell editor did not open');
-        state.caretAtEnd = args[1];
-        return undefined;
+        const editor = state.editor === null ? null : { contains: () => false };
+        return runInNewContext(`(${expr.toString()})(...args)`, {
+          args,
+          document: {
+            activeElement: state.editorUnfocused ? {} : editor,
+            querySelector: () => editor,
+            createRange: () => ({ selectNodeContents: () => { state.caretAtEnd = false; },
+              collapse: () => { state.caretAtEnd = true; } }),
+          },
+          getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+        });
       }
       if (expr === 'document.visibilityState') return state.visible ? 'visible' : 'hidden';
-      if (expr === DIALOG_PROBE) return state.dialog;
+      if (expr === DIALOG_PROBE || expr === OTHER_DIALOG_PROBE) return state.dialog;
       if (expr === NAME_BOX_FOCUSED) return state.focus === 'namebox';
-      if (expr === NAME_BOX_CLEAR) { if (!state.nameBoxIgnoresClear) state.typed = ''; return state.typed; }
+      if (typeof expr === 'string' && expr.includes("box.value = ''")) { if (!state.nameBoxIgnoresClear) state.typed = ''; return state.typed; }
       // The Name Box's text: what is being typed while it has focus, else the current cell.
       if (expr.includes(NAME_BOX)) return state.focus === 'namebox' ? state.typed : state.at;
       if (expr.includes('formula-bar')) return state.cells[state.at] ?? '';
@@ -65,6 +81,7 @@ function fakeSheet({
     },
     click: async (selector) => {
       if (state.dialog) return;
+      if (selector.includes('sheet-tab')) { state.tabName = state.targetTab; state.gid = '1'; state.readyAfter = 4; state.cells = { C1: 'new tab' }; }
       if (selector === NAME_BOX && !state.nameBoxRefusesFocus) state.focus = 'namebox';
     },
     type: async (text) => {
@@ -72,7 +89,12 @@ function fakeSheet({
       if (state.focus === 'namebox') state.typed += text;
       else if (state.editor !== null) state.editor = state.caretAtEnd ? state.editor + text : text;
     },
+    info: async () => ({ url: `https://docs.google.com/spreadsheets/d/test/edit#gid=${state.gid}` }),
     key: async (spec) => {
+      state.keys.push(spec);
+      if (spec === 'Home') return;
+      if (spec === 'Shift+End') { state.selected = true; return; }
+      if (spec === 'Backspace') { if (state.selected && !state.nameBoxIgnoresClear) state.typed = ''; return; }
       if (state.dialog) { if (spec === 'Escape') state.dialog = ''; return; } // a dialog takes every key
       if (spec === 'Escape') { state.editor = null; state.focus = 'grid'; return; }
       if (spec !== 'Enter') throw new Error(`unexpected key ${spec}`);
@@ -196,11 +218,11 @@ test('the foreground is taken only when asked for', async () => {
 
 // --- stopping instead of flooding the user with dialogs -----------------------
 
-test('a jump that makes Sheets show a dialog stops the run after one dialog, and dismisses it', async () => {
+test('a jump that makes Sheets show a dialog stops the run after one dialog, and preserves it', async () => {
   const { sheet, state } = sheetOf({ jumpDialog: 'Invalid range' });
   await assert.rejects(sheet.select('K25'), (error) => error instanceof SheetStopError && /Invalid range/.test(error.message));
   assert.equal(state.dialogs, 1);
-  assert.equal(state.dialog, '');
+  assert.equal(state.dialog, 'Invalid range');
 });
 
 test('findRow stops at the first dialog instead of trying row after row', async () => {
@@ -219,10 +241,10 @@ test('a Name Box that keeps its old cell text still jumps, instead of typing "C1
 
 test('text other than the cell in the Name Box is never entered: Escape, no jump, no named range', async () => {
   const { sheet, state } = sheetOf({ nameBoxKeepsText: true, nameBoxIgnoresClear: true });
-  await assert.rejects(sheet.select('K25'), (error) => error instanceof SheetStopError && /held "A1K25" instead of K25/.test(error.message));
+  await assert.rejects(sheet.select('K25'), (error) => error instanceof SheetStopError && /did not clear/.test(error.message));
   assert.equal(state.jumps, 0);
   assert.equal(state.at, 'A1');
-  assert.equal(state.focus, 'grid');
+  assert.equal(state.focus, 'namebox');
 });
 
 test('nothing is typed when the Name Box does not take focus, so no cell gets the text', async () => {
@@ -433,7 +455,7 @@ test('readExportCsv names a failed load, and closes the stream when a read fails
 test('qualifyRange puts a bare range on the current tab and keeps a named one', () => {
   assert.equal(qualifyRange('k2:k300', 'Gaps!B9'), 'Gaps!K2:K300');
   assert.equal(qualifyRange('K:K', "Q4 'plan'!A1"), "Q4 'plan'!K:K");
-  assert.equal(qualifyRange('Other!A1:B2', 'Gaps!B9'), 'Other!A1:B2');
+  assert.throws(() => qualifyRange('Other!A1:B2', 'Gaps!B9'), /current tab/);
   assert.throws(() => qualifyRange('K2:K300', ''), /current tab's name/);
   for (const bad of ['', 'K2 to K9', '=A1', null]) assert.throws(() => qualifyRange(bad, 'Gaps!B9'), /expected a range/, String(bad));
 });
@@ -513,4 +535,238 @@ test('countMatches counts the cells Find and replace would change, in the range 
   assert.equal(countMatches(table, '^\\d$', { regex: true }), 1);
   assert.equal(countMatches(table, '3/3 (old)'), 1); // the text is literal unless regex
   assert.throws(() => countMatches(table, 'x', { range: 'nope!' }), /expected a range/);
+});
+
+test('append adds text occurring in the middle rather than treating it as an existing suffix', async () => {
+  const { sheet, state } = sheetOf({ cells: { L20: 'note then more' } });
+  await sheet.append('L20', ' note');
+  assert.equal(state.cells.L20, 'note then more note');
+});
+
+test('the active hash gid wins over an older query gid', () => {
+  assert.equal(sheetLocation('https://docs.google.com/spreadsheets/d/test/edit?gid=0#gid=42').gid, '42');
+});
+
+test('goToTab waits for a delayed grid, invalidates the export, and writes on the new tab', async () => {
+  const { sheet, state } = sheetOf({ cells: { C1: 'old tab' }, nameBoxKeepsText: true });
+  await sheet.table();
+  assert.equal(await sheet.goToTab('Results'), 'Results');
+  assert.ok(state.readyAfter < 0);
+  assert.equal((await sheet.table())[0][2], 'new tab');
+  await sheet.set('C1', 'updated');
+  assert.equal(state.cells.C1, 'updated');
+  assert.equal(state.fronted, 0);
+  await assert.rejects(sheet.goToTab('Missing'), /expected one visible/);
+});
+
+test('writes stop without typing when the grid stays busy', async () => {
+  const { sheet, state } = sheetOf();
+  state.readyAfter = 100;
+  await assert.rejects(sheet.set('C1', 'unsafe'), /did not settle/);
+  assert.equal(state.keys.length, 0);
+  assert.equal(state.edits, 0);
+});
+
+test('table invalidates cached data after a tab switch outside the helper', async () => {
+  const { sheet, state } = sheetOf({ cells: { A1: 'first' } });
+  await sheet.table();
+  state.gid = '2'; state.cells = { A1: 'second' };
+  assert.equal((await sheet.table())[0][0], 'second');
+});
+
+test('Name Box input events clear a separate application model before inserting the target', async () => {
+  const f = fakeSheet({ nameBoxKeepsText: true });
+  let model = 'J3';
+  const originalEval = f.tab.eval;
+  f.tab.eval = async (expr, ...args) => {
+    // A direct value assignment does not update the model used on the next input.
+    if (typeof expr === 'string' && expr.includes("box.value = ''")) { f.state.typed = ''; return ''; }
+    return originalEval(expr, ...args);
+  };
+  const originalKey = f.tab.key;
+  f.tab.key = async spec => { await originalKey(spec); if (spec === 'Backspace') model = f.state.typed; };
+  f.tab.type = async text => { model += text; f.state.typed = model; };
+  const sheet = makeSheetApi(f.tab, noSleep);
+  await sheet.select('C1');
+  assert.equal(f.state.at, 'C1');
+});
+
+test('a late Name Box rewrite or lost focus prevents Enter', async () => {
+  for (const loseFocus of [false, true]) {
+    const f = fakeSheet();
+    const type = f.tab.type;
+    f.tab.type = async text => { await type(text); f.state.pending = true; };
+    const sheet = makeSheetApi(f.tab, async () => {
+      if (!f.state.pending) return;
+      if (loseFocus) f.state.focus = 'grid';
+      else f.state.typed = 'C1J3';
+    });
+    await assert.rejects(sheet.select('C1'), SheetStopError);
+    assert.equal(f.state.keys.includes('Enter'), false);
+  }
+});
+
+test('passive chat bubbles and blocking dialogs are preserved without any keystroke', async () => {
+  for (const message of ['Close Learn more Join chat', 'Invalid range', 'Find and replace']) {
+    const { sheet, state } = sheetOf();
+    state.dialog = message;
+    await assert.rejects(sheet.select('C1'), SheetStopError);
+    await assert.rejects(sheet.replaceAll('old', 'new'), SheetStopError);
+    assert.equal(state.dialog, message);
+    assert.deepEqual(state.keys, []);
+  }
+});
+
+// A dialog fake exercises the public replaceAll flow, including clicks and scope
+// persistence. DOM extraction is tested separately below with nested result text.
+function replacementSheet({ message = 'Replaced 2 instances', keepScope = true, unchanged = false,
+  cells = { A1: 'old', A2: 'old' }, partial = false, popup = '' } = {}) {
+  const f = fakeSheet({ cells });
+  const ui = { open: false, scope: 'All sheets', range: 'Gaps!A1', options: Object.fromEntries(
+    ['matchCase', 'entireCell', 'regex', 'formulas', 'links'].map(k => [k, false])), lines: [], writes: 0 };
+  const originalEval = f.tab.eval;
+  f.tab.eval = async (expr, ...args) => {
+    if (expr === inspectFindReplace || (typeof expr === 'function' && expr.name === 'inspectFindReplace'))
+      return ui.open ? { hasControls: true, ...ui } : null;
+    if (typeof expr === 'function' && args[0] === 'Find and replace') return true;
+    if (typeof expr === 'function' && ['This sheet', 'Specific range'].includes(args[0])) return true;
+    if (typeof expr === 'function' && args[0]?.startsWith('[data-ctc-sheet=')) {
+      const name = JSON.parse(args[0].slice('[data-ctc-sheet='.length, -1));
+      return ui[name];
+    }
+    return originalEval(expr, ...args);
+  };
+  f.tab.waitfor = async () => {};
+  f.tab.fill = async (selector, text) => { ui[JSON.parse(selector.slice('[data-ctc-sheet='.length, -1))] = text; };
+  const click = f.tab.click;
+  f.tab.click = async selector => {
+    if (!selector.startsWith('[data-ctc-sheet=')) return click(selector);
+    const action = JSON.parse(selector.slice('[data-ctc-sheet='.length, -1));
+    if (action === 'menu:find-replace') ui.open = true;
+    if (action === 'button:Done') ui.open = false;
+    if (keepScope && action === 'scope:this') ui.scope = 'This sheet';
+    if (keepScope && action === 'scope:range') ui.scope = 'Specific range';
+    if (action.startsWith('option:')) ui.options[action.slice(7)] = !ui.options[action.slice(7)];
+    if (action === 'button:Replace all') {
+      ui.writes++;
+      f.state.dialog = popup;
+      if (!unchanged) for (const ref of Object.keys(f.state.cells)) {
+        f.state.cells[ref] = f.state.cells[ref].replaceAll(ui.find, ui.replace);
+        if (partial) break;
+      }
+      ui.lines = message ? [message] : [];
+    }
+  };
+  const key = f.tab.key;
+  f.tab.key = async spec => { if (spec !== 'Tab') await key(spec); };
+  return { ...f, ui, sheet: makeSheetApi(f.tab, noSleep, { readCsv: async () => exportOf(f.state.cells) }) };
+}
+
+test('replaceAll sets range and options, reads a result, and closes its own successful dialog', async () => {
+  const { sheet, ui } = replacementSheet();
+  const result = await sheet.replaceAll('old', 'new', { range: 'A1:A2', entireCell: true });
+  assert.equal(result.replaced, 2);
+  assert.equal(result.scope, 'Gaps!A1:A2');
+  assert.equal(ui.scope, 'Specific range');
+  assert.equal(ui.options.entireCell, true);
+  assert.equal(ui.open, false);
+});
+
+test('replaceAll refuses a scope that did not stick and leaves the dialog open', async () => {
+  const { sheet, ui } = replacementSheet({ keepScope: false });
+  await assert.rejects(sheet.replaceAll('old', 'new'), /requested scope/);
+  assert.equal(ui.writes, 0);
+  assert.equal(ui.open, true);
+});
+
+test('missing results use export counts only for complete literal entire-cell replacements', async () => {
+  const { sheet, ui } = replacementSheet({ message: '' });
+  const result = await sheet.replaceAll('old', 'new', { range: 'A1:A2', entireCell: true, matchCase: true });
+  assert.equal(result.replaced, 2);
+  assert.equal(ui.open, false);
+  for (const options of [{}, { regex: true }, { formulas: true }, { links: true }]) {
+    const f = replacementSheet({ message: '' });
+    await assert.rejects(f.sheet.replaceAll('old', 'new', options), /showed no result/);
+    assert.equal(f.ui.open, true);
+  }
+});
+
+test('missing results never report partial replacement, stale exports, or no-op writes as success', async () => {
+  for (const config of [{ partial: true }, { unchanged: true }, { cells: { A1: 'other' } }]) {
+    const { sheet, ui } = replacementSheet({ message: '', ...config });
+    await assert.rejects(sheet.replaceAll('old', 'new', { entireCell: true, matchCase: true }), /showed no result/);
+    assert.equal(ui.open, true);
+  }
+});
+
+test('result inspection reads sentences split across nested elements', () => {
+  const element = (text, children = []) => ({ textContent: text, children, offsetParent: {},
+    matches: () => false, querySelector: () => null });
+  const number = element('2');
+  const result = element('Replaced 2 instances of old with new', [number]);
+  const dialog = { offsetParent: {}, querySelector: () => null,
+    querySelectorAll: selector => selector === '*' ? [result, number] : [] };
+  const state = runInNewContext(`(${inspectFindReplace.toString()})('dialog', 'mark', {})`, {
+    document: { querySelectorAll: () => [dialog] },
+  });
+  assert.ok(state.lines.some(line => replacedCount(line) === 2));
+});
+
+
+test('replaceAll preserves an unexpected popup appearing after the write', async () => {
+  const { sheet, state, ui } = replacementSheet({ popup: 'Invalid range' });
+  await assert.rejects(sheet.replaceAll('old', 'new'), SheetStopError);
+  assert.equal(state.dialog, 'Invalid range');
+  assert.equal(ui.open, true);
+});
+
+test('result parsing does not mistake quoted search text for a result', () => {
+  assert.equal(replacedCount('Find Replaced 99 instances'), null);
+});
+
+
+test('a stale editor element without focus cannot receive a write', async () => {
+  const { sheet, state } = sheetOf({ cells: { C1: 'original' } });
+  state.editorUnfocused = true;
+  await assert.rejects(sheet.set('C1', 'changed'), /did not take focus/);
+  assert.equal(state.cells.C1, 'original');
+  assert.equal(state.edits, 0);
+});
+
+test('sheet tab matching uses exact names and rejects duplicate or hidden tabs', () => {
+  const tabs = ['Results', 'Results archive', 'Hidden'].map(name => ({
+    textContent: name, offsetParent: name === 'Hidden' ? null : {},
+    querySelector: () => null, setAttribute: (key, value) => { chosen = name; marked.add(name); }, removeAttribute: () => marked.delete(name),
+  }));
+  let chosen;
+  const marked = new Set();
+  const run = name => runInNewContext(`(${tagSheetTab.toString()})(name, 'mark')`, {
+    name, document: { querySelectorAll: () => tabs },
+  });
+  run('Results');
+  assert.equal(chosen, 'Results');
+  run('Results archive');
+  assert.deepEqual([...marked], ['Results archive']);
+  assert.throws(() => run('Hidden'), /found 0/);
+  tabs.push(tabs[0]);
+  assert.throws(() => run('Results'), /found 2/);
+});
+
+test('grid readiness requires controls and no visible busy indicator', () => {
+  let busy = true;
+  const nodes = {
+    '.docs-sheet-active-tab': { textContent: 'Results', querySelector: () => null },
+    '#t-name-box': { value: 'J3' },
+    '#t-formula-bar-input .cell-input': { textContent: 'value' },
+  };
+  const read = () => runInNewContext(`(${gridState.toString()})()`, {
+    URL, location: { href: 'https://docs.google.com/spreadsheets/d/test/edit?gid=0#gid=42' },
+    document: { querySelector: selector => nodes[selector], querySelectorAll: () => busy ? [{ offsetParent: {} }] : [] },
+  });
+  assert.equal(read(), null);
+  busy = false;
+  assert.equal(read().gid, '42');
+  assert.equal(read().name, 'Results');
+  delete nodes['#t-formula-bar-input .cell-input'];
+  assert.equal(read(), null);
 });

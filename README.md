@@ -357,6 +357,18 @@ return await tab.eval(() => document.querySelectorAll('.result').length);
 JS
 ```
 
+### Google Sheets helpers
+
+In `run` scripts, use `tab.sheet.goToTab('Results')` before reading or writing another
+sheet tab, then `tab.sheet.get('C1')`, `set('C1', 'Ready')`, or `replaceAll(...)`.
+The helper waits for stable grid controls, verifies Name Box text and focus before
+Enter, and reads cell writes back. Unexpected dialogs, including passive chat bubbles,
+stop the operation and stay open for inspection. It never joins chat.
+
+See the [Sheets skill reference](skills/chrome-tab-control/SKILL.md#google-sheets-tabsheet)
+for ranges, bulk replacements, export-count limitations, and retry rules. The fake-sheet
+tests run with `make test`; they do not establish compatibility with every live Sheets UI.
+
 ## ⚠️ Foreground-only: user activation
 
 The most expensive gotcha in this tool. Chrome grants **transient user activation**

@@ -188,7 +188,7 @@ test('run gives scripts the Sheets helpers as tab.sheet, with errors naming the 
       await tab.sheet.get('not a cell');
     `);
     assert.equal(r.code, 1);
-    assert.equal(r.stdout.trim(), 'append,findRow,findRows,get,replaceAll,replaceMany,select,set,table');
+    assert.equal(r.stdout.trim(), 'append,findRow,findRows,get,goToTab,replaceAll,replaceMany,select,set,table');
     assert.match(r.stderr, /expected a cell like "K25".*\(script line 3\)/);
   });
 });

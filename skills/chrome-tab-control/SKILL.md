@@ -263,26 +263,36 @@ which drives the Name Box, formula bar and cell editor the way a person does:
 
 | Method | What it does |
 |---|---|
+| `tab.sheet.goToTab('Results')` | Switches to one exact visible sheet-tab name; waits for the active tab and grid controls to settle, and invalidates cached exports. Missing or ambiguous names fail. |
 | `tab.sheet.get('K25')` | **Returns** the cell's text, as the formula bar shows it |
 | `tab.sheet.set('K25', 'Done', { verify })` | Replaces the cell and reads it back. `verify(got, want)` accepts a value Sheets stores differently (a typed `Dec 14` becomes `12/14/2026`). |
 | `tab.sheet.append('L25', ' [me] note')` | Adds to the end of the cell, keeping what is there |
 | `tab.sheet.findRow('F', 'The avatar read', { from, to })` | **Returns** the first visible row whose cell starts with the text (a RegExp is tested; `''` finds an empty cell), or `null` |
 | `tab.sheet.findRows('K', /^Open$/, { from, to })` | **Returns** every matching row number, hidden rows included |
 | `tab.sheet.table({ fresh })` | **Returns** the whole tab as rows of cells (`rows[r - 1][c]`, row 1 first), hidden rows included |
-| `tab.sheet.replaceAll('Old', 'New', { range, entireCell, matchCase, regex, formulas, links })` | Sheets' own Find and replace → **Replace all**, in one step. **Returns** `{ replaced, message, scope }`; when the dialog shows no result line, `replaced` is counted from the sheet's export before and after (message `no result line; counted from the sheet`). Searches the current tab, or `range` (`'K2:K300'`); never all tabs. Options are the dialog's checkboxes, off by default. |
+| `tab.sheet.replaceAll('Old', 'New', { range, entireCell, matchCase, regex, formulas, links })` | Sheets' own Find and replace → **Replace all**, in one step. **Returns** `{ replaced, message, scope }`; when no result line appears, export counting is allowed only for literal, case-sensitive, entire-cell replacements with all original matches gone (message `no result line; counted from the sheet`). Other ambiguous outcomes stop for inspection. Searches the current tab, or `range` (`'K2:K300'`); never all tabs. Options are the dialog's checkboxes, off by default. |
 | `tab.sheet.replaceMany([[from, to], ...], { range, ...options })` | Several **Replace all**s in order, for batch rewrites. A pair is `[find, replace]` or `{ find, replace, ...options }` (its own options win). A RegExp `find` searches by regular expression (case kept unless `/i`). Every pair is checked before the first runs; a failure says which pairs were applied, and that the failing pair may have been. **Returns** one `replaceAll` result per pair. |
 | `tab.sheet.select('K25')` | Goes to the cell; retries a missed jump |
 
 Every jump goes through the Name Box, and a jump that goes wrong makes Sheets show the
-user a dialog (e.g. "Invalid range"). So a run **stops at the first dialog** (dismissing
-it once) with a `SheetStopError`, never types unless the Name Box has focus, empties the
-Name Box before typing, and never presses Enter unless it holds exactly the cell (other text
+user a dialog (e.g. "Invalid range"). So a run **stops at the first unexpected dialog** (leaving
+it open) with a `SheetStopError`, never types unless the Name Box has focus, empties the
+Name Box using keyboard selection and deletion before typing, and never presses Enter unless it holds exactly the cell (other text
 there could become a named range); it presses Escape and stops instead. It also stops
 after 60 jumps. On a `SheetStopError`, do not re-run the script: tell the user what it
-said and check the sheet first.
+said and check the sheet first. This includes passive bubbles such as "Join chat";
+the helper never joins chat or silently dismisses a popup. Only its own successful
+Find and replace dialog is closed; an existing dialog or an uncertain result is left open.
+
+`goToTab` and `select` require three stable grid observations (350 ms apart), including
+the active tab, URL gid, Name Box and formula bar, with no visible busy indicator.
+This is a readiness heuristic, not a guarantee that Sheets has saved to the server.
+Writes still read back the edited cell. Use `goToTab` instead of a hand-written click
+and sleep when changing sheet tabs.
 
 ```bash
 scripts/tab-control-cli.mjs run <tab> <<'JS'
+await tab.sheet.goToTab('Gaps');
 const row = await tab.sheet.findRow('B', /^28$/);           // the row whose ID is 28
 await tab.sheet.set(`K${row}`, 'Ready for retest');
 await tab.sheet.append(`L${row}`, ' [dagang] Fixed on box 12/14.');
@@ -324,21 +334,27 @@ JS
 ```
 
 - **Writes are safe to repeat.** A cell that already holds the value (or already
-  ends with the appended text) is left alone, so after a failure re-run the whole
-  script.
+  ends with the appended text) is left alone, so verified writes can be repeated. After a dialog, uncertain write, or
+  `SheetStopError`, inspect the sheet before retrying.
 - **Use the sheet's own row numbers.** `table`, `findRows` and `findRow` read the
   tab's export (`/export?format=csv`), which keeps hidden rows, so its row N is the
   sheet's row N. The gviz CSV (`/gviz/tq?tqx=out:csv`) does not: it may leave rows
   out, so its row 7 may be sheet row 20. `select` refuses a cell on a hidden row,
   and `findRow` checks each candidate on the grid, so it returns only visible rows.
 - **One export per script until a write.** The export is read once and reused; any
-  `set`, `append` or `replaceAll` drops it, and `table({ fresh: true })` re-reads it.
+  `set`, `append`, `replaceAll`, `goToTab`, or observed URL change drops it, and `table({ fresh: true })` re-reads it.
   Google rate-limits the export (HTTP 429 after a few reads in a row); a 429 is
   retried after 3 s and 10 s. `findRow` falls back to going row by row (one Name Box
   jump per row, slow) only when the export cannot be read.
 - **`replaceAll` is a bulk write.** Give it a `range` and `entireCell: true` for a
   status column, so text inside other cells is left alone, and check the result with
-  `findRows`. It reports `replaced: 0` with "No matches found" when nothing matched.
+  `findRows`. It reports `replaced: 0` when the dialog says "No matches found". The export
+  fallback cannot safely infer regex, substring, formula or link replacement counts;
+  it requires `entireCell: true`, `matchCase: true`, a different replacement, and all
+  original matches gone. A partial decrease, unchanged export, or zero initial matches
+  without a result line is ambiguous and stops. Qualified ranges must name the current
+  tab. Result text may contain nested markup; localized result wording still needs
+  live validation.
 - **Edits stay in the background.** A background tab loses keyboard focus and Sheets
   then drops typed input without an error, so for a hidden tab `tab.sheet` turns on
   CDP focus emulation (`Emulation.setFocusEmulationEnabled`) and types without
